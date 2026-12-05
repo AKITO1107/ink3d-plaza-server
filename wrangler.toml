@@ -1,0 +1,14 @@
+name = "ink3d-plaza"
+main = "src/index.js"
+compatibility_date = "2025-04-01"
+
+[[durable_objects.bindings]]
+name = "PLAZA"
+class_name = "Plaza"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Plaza"]
+
+[vars]
+ALLOWED_ORIGINS = ""
