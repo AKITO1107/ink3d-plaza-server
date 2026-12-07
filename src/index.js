@@ -316,3 +316,5 @@ export class Stats {
       }
     }
     return json({ ok: false, err: "not found" }, 404);
+  }
+}
