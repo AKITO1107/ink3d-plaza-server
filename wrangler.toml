@@ -2,13 +2,26 @@ name = "ink3d-plaza"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
 
+# ひろばの部屋（位置のまとめ配信）
 [[durable_objects.bindings]]
 name = "PLAZA"
 class_name = "Plaza"
 
+# 試合結果の集計・ランキング・フェスの集計
+[[durable_objects.bindings]]
+name = "STATS"
+class_name = "Stats"
+
+# 無料プランでは SQLite 版の Durable Object だけが使えます
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Plaza"]
 
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Stats"]
+
 [vars]
+# 空のままなら、どのページからでもつながります。つなぐページを絞りたいときは、
+# 例: "publee.site,claude.ai" のように、ホスト名の末尾をカンマ区切りで書きます。
 ALLOWED_ORIGINS = ""
