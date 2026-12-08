@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 3;
+const VER = 4;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -38,10 +38,24 @@ function originOk(request, env) {
   return list.some(h => host === h || host.endsWith("." + h));
 }
 
+// 文字列から32ビットの数を作る（FNV-1a。ゲーム側にも同じ式があります）
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h >>> 0;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS_PRE });
+    // 毎日のギア入荷：日本時間の朝6時に入れかわる「その日の種(seed)」を配る（保存はしません。ゲームがseedから品ぞろえを決めます）
+    if (url.pathname === "/shop/today") {
+      const now = Number(env.FAKE_NOW) > 0 ? Number(env.FAKE_NOW) : Date.now();
+      const id = new Date(now + 3 * 3600 * 1000).toISOString().slice(0, 10);       // 日本時間 朝6時が日の区切り
+      const next = Date.parse(id + "T00:00:00Z") - 3 * 3600 * 1000 + 86400000;
+      return json({ ok: true, id, seed: fnv1a("ink3d-shop|" + id + "|" + (env.SHOP_SALT || "")), next, now });
+    }
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free") });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
