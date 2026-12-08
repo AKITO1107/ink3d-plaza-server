@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 4;
+const VER = 5;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -59,7 +59,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free") });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
@@ -282,6 +282,8 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS fest(wk TEXT,vid TEXT,t INT,m INT,w INT,p INT,k INT,u INT,PRIMARY KEY(wk,vid))",
       "CREATE TABLE IF NOT EXISTS fest_final(wk TEXT PRIMARY KEY,j TEXT)",
       "CREATE TABLE IF NOT EXISTS hidden(iid TEXT PRIMARY KEY)",
+      "CREATE TABLE IF NOT EXISTS errs(sig TEXT PRIMARY KEY,ver TEXT,msg TEXT,stack TEXT,env TEXT,ctx TEXT,n INT,first INT,last INT)",
+      "CREATE TABLE IF NOT EXISTS errdev(sig TEXT,iid TEXT,PRIMARY KEY(sig,iid))",
     ]) this.sql.exec(q);
   }
   limit(ip, key, max, ms) {                         // IPの値は保存せず、メモリの中だけで数える
@@ -299,6 +301,8 @@ export class Stats {
     this.sql.exec("DELETE FROM fest WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM fest_final WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM day_cnt WHERE day < ?", new Date(now - 60 * DAY).toISOString().slice(0, 10));
+    this.sql.exec("DELETE FROM errs WHERE last < ?", now - 30 * DAY);                          // 不具合の報告は30日で消えます
+    this.sql.exec("DELETE FROM errdev WHERE sig NOT IN (SELECT sig FROM errs)");
   }
   admin(request) {
     const k = this.env.ADMIN_KEY;
@@ -402,6 +406,27 @@ export class Stats {
       return json({ ok: true, final: false, T });
     }
 
+    // ---- ⑨ 不具合の自動報告（同意した人だけ。名前・IPは保存しません）
+    if (P === "/err" && request.method === "POST") {
+      if (!this.limit(ip, "err", Number(this.env.RATE_ERR) || 10, 600000)) return json({ ok: false, err: "rate" }, 429);   // RATE_ERR は動作確認用
+      const b = body, tx = (v, max, keepNl) => String(v == null ? "" : v).replace(keepNl ? /[\u0000-\u0009\u000b-\u001f\u007f]/g : /[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+      const ver = tx(b.ver, 12), msg = tx(b.msg, 200), stack = tx(b.stack, 600, true), env = tx(b.env, 80), ctx = tx(b.ctx, 120), iid = String(b.iid || "");
+      if (!/^\d{1,3}\.\d{1,3}$/.test(ver) || !msg || !RE_IID.test(iid)) return json({ ok: false, err: "bad value" }, 400);
+      const frame = (stack.split("\n")[0] || "").slice(0, 80);
+      const sig = fnv1a(ver + "|" + msg.slice(0, 100) + "|" + frame).toString(16).padStart(8, "0");
+      this.sql.exec("INSERT INTO errs(sig,ver,msg,stack,env,ctx,n,first,last) VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(sig) DO UPDATE SET n=n+1,last=excluded.last,stack=excluded.stack,env=excluded.env,ctx=excluded.ctx", sig, ver, msg, stack, env, ctx, now, now);
+      this.sql.exec("INSERT OR IGNORE INTO errdev(sig,iid) VALUES(?,?)", sig, iid);
+      const c = [...this.sql.exec("SELECT COUNT(*) c FROM errs")][0].c;
+      if (c > 300) { this.sql.exec("DELETE FROM errs WHERE sig IN (SELECT sig FROM errs ORDER BY last ASC LIMIT ?)", c - 280); this.sql.exec("DELETE FROM errdev WHERE sig NOT IN (SELECT sig FROM errs)"); }
+      return json({ ok: true, sig });
+    }
+    if (P === "/errs" && request.method === "GET") {
+      const v = url.searchParams.get("ver") || "";
+      const rows = [...this.sql.exec("SELECT sig,ver,msg,stack,env,ctx,n,first,last,(SELECT COUNT(*) FROM errdev d WHERE d.sig=errs.sig) dev FROM errs" + (/^\d{1,3}\.\d{1,3}$/.test(v) ? " WHERE ver=?" : "") + " ORDER BY last DESC LIMIT 100", ...(/^\d{1,3}\.\d{1,3}$/.test(v) ? [v] : []))];
+      const total = [...this.sql.exec("SELECT COUNT(*) c FROM errs")][0].c;
+      return json({ ok: true, total, rows });
+    }
+
     // ---- 管理（ADMIN_KEY が設定されているときだけ）
     if (P.startsWith("/admin/")) {
       if (!this.admin(request)) return json({ ok: false, err: "forbidden" }, 403);
@@ -414,6 +439,15 @@ export class Stats {
         if (!RE_IID.test(String(body.iid || ""))) return json({ ok: false, err: "bad iid" }, 400);
         if (P === "/admin/hide") this.sql.exec("INSERT OR IGNORE INTO hidden(iid) VALUES(?)", body.iid);
         else this.sql.exec("DELETE FROM hidden WHERE iid=?", body.iid);
+        return json({ ok: true });
+      }
+      if (P === "/admin/clear-errs" && request.method === "POST") {
+        this.sql.exec("DELETE FROM errs"); this.sql.exec("DELETE FROM errdev");
+        return json({ ok: true });
+      }
+      if (P === "/admin/del-err" && request.method === "POST") {
+        if (!/^[0-9a-f]{8}$/.test(String(body.sig || ""))) return json({ ok: false, err: "bad sig" }, 400);
+        this.sql.exec("DELETE FROM errs WHERE sig=?", body.sig); this.sql.exec("DELETE FROM errdev WHERE sig=?", body.sig);
         return json({ ok: true });
       }
       if (P === "/admin/clear-stats" && request.method === "POST") {
