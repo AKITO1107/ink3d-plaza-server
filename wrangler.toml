@@ -25,3 +25,8 @@ new_sqlite_classes = ["Stats"]
 # 空のままなら、どのページからでもつながります。つなぐページを絞りたいときは、
 # 例: "publee.site,claude.ai" のように、ホスト名の末尾をカンマ区切りで書きます。
 ALLOWED_ORIGINS = ""
+
+[observability.logs]
+enabled = false
+invocation_logs = true
+
