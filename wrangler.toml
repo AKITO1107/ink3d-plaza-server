@@ -26,7 +26,9 @@ new_sqlite_classes = ["Stats"]
 # 例: "publee.site,claude.ai" のように、ホスト名の末尾をカンマ区切りで書きます。
 ALLOWED_ORIGINS = ""
 
+# ひろばのチャット："free"=自由入力もOK / "preset"=定型文だけ / "off"=チャット停止
+CHAT_MODE = "free"
+
 [observability.logs]
 enabled = false
 invocation_logs = true
-
