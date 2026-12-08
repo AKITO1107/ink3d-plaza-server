@@ -3,12 +3,25 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 2;
+const VER = 3;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
 const STALE = 25000;          // この時間なにも送ってこない人は外す(ms)
 const FULL_EVERY = 8;         // ギア・見た目は、8回に1回だけ配る
+
+// ---- ひろばのチャット（Ver 3）----
+// CHAT_MODE（wrangler.toml の [vars]）: "free"=自由入力もOK / "preset"=定型文だけ / "off"=チャット停止
+const CHAT_MAX = 40;          // 1つのメッセージの最大文字数
+const CHAT_GAP = 1500;        // 1人が続けて送れる最短間隔(ms)
+const CHAT_WIN = 30000;       // この時間の中で…
+const CHAT_WIN_MAX = 8;       // …送れる最大数
+const CHAT_MUTE = 60000;      // 禁止の言葉を3回送ると、この時間だけ送れなくなる(ms)
+const PRESETS = [
+  "こんにちは！", "よろしく！", "いっしょにバトルしよう！", "ナイス！", "ありがとう！",
+  "おつかれさま！", "ごめんね", "ちょっと待ってね", "またあそぼう！", "GG！",
+  "かっこいいね！", "がんばろう！",
+];
 
 const CORS = { "access-control-allow-origin": "*" };
 const CORS_PRE = { ...CORS, "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type,x-admin-key", "access-control-max-age": "86400" };
@@ -29,7 +42,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS_PRE });
-    if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now() });
+    if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free") });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
     if (/^\/(stat|stats|rank|fest|admin)(\/|$)/.test(url.pathname)) {
@@ -71,6 +84,41 @@ function clean(d) {
   return o;
 }
 
+// 言葉のフィルター：記号・空白・全角半角・カタカナ/ひらがなの違いをならしてから調べる
+const toKana = (s) => s.replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
+const normTxt = (s) => toKana(String(s).normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""));
+// 個人情報・外へさそう言葉（ひろばでは送れない）
+const PII = [
+  /https?|www|\.com|\.net|\.jp|\.org|\.io|\.gg|\.me|\.ly|\.tv|\.xyz|どっとこむ|どっとじぇいぴー/,
+  /instagram|いんすた|insta|discord|でぃすこ|twitter|ついった|tiktok|てぃっくとっく|snapchat|すなっぷ|kakao|かかお|telegram|てれぐらむ|youtube.*ちゃんねる/,
+  /(らいん|line).*(id|あいでぃ|こうかん|交換|おしえ|教え|ついか|追加|ぐるーぷ|ふれんど|きいて|おくる|はいって)|(id|あいでぃ|こうかん|交換|おしえ|教え|ついか|追加).*(らいん|line)/,
+  /めあど|めーるあどれす|でんわばんごう|電話番号|じゅうしょ|住所|ほんみょう|本名|がっこうめい|学校名|おしえて.*(じゅうしょ|なまえ|がっこう)/,
+];
+// 禁止の言葉（暴言・性的な言葉）。誤検出が多いものは、後ろの文字で除いています
+const NG = [
+  /しね(?!ま|ん|っと)|しんで(?!ん|ぃ)|しんじまえ|しんでしまえ|ころす|ころし(?!あ)|ころせ|くたばれ|きえろ|きえてしまえ/,
+  /死ね|死んで|氏ね|殺す|殺し|殺せ|消えろ|自殺|じさつ/,
+  /ぶす|ぶさいく|でぶ|きもい|きしょい|きしょ(?!う)|うざい|うざ(?!わ)|くそ(?!う)|ばか(?!り)|馬鹿|あほ(?!う)|阿呆|かす(?!み|て|が)/,
+  /せっくす|えっち|えろ|ちんこ|ちんちん|まんこ|おっぱい|ぽるの|ふぇら|おなにー|ろり(?!ー)|しょた/,
+  /fuck|shit|bitch|dick|pussy|nigg|kys|retard|rape/,
+];
+function chatBad(text) {
+  const n = normTxt(text);
+  if (!n) return "empty";
+  if (/@/.test(String(text).normalize("NFKC"))) return "pii";
+  const digits = (String(text).normalize("NFKC").match(/\d/g) || []).length;
+  if (digits >= 7) return "pii";
+  for (const re of PII) if (re.test(n)) return "pii";
+  for (const re of NG) if (re.test(n)) return "ng";
+  return "";
+}
+function cleanChat(m) {
+  if (typeof m !== "string") return "";
+  let t = m.replace(/[\u0000-\u001f\u007f<>&"'`\\\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "").replace(/\s+/g, " ").trim();
+  t = t.replace(/(.)\1{3,}/gu, "$1$1$1");                   // 同じ文字の連打は3つまで
+  return Array.from(t).slice(0, CHAT_MAX).join("");
+}
+
 export class Plaza {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -99,7 +147,7 @@ export class Plaza {
     const id = crypto.randomUUID().slice(0, 8);
     this.ctx.acceptWebSocket(pair[1]);
     pair[1].serializeAttachment({ id, last: Date.now(), at: 0, p: {} });
-    pair[1].send(JSON.stringify({ t: "hi", id, max: MAX_ROOM, ver: VER }));
+    pair[1].send(JSON.stringify({ t: "hi", id, max: MAX_ROOM, ver: VER, chat: this.chatMode() }));
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -107,7 +155,9 @@ export class Plaza {
     if (typeof msg !== "string" || msg.length > 1500) return;
     let d;
     try { d = JSON.parse(msg); } catch { return; }
-    if (!d || d.t !== "p") return;
+    if (!d) return;
+    if (d.t === "c") return this.chat(ws, d);
+    if (d.t !== "p") return;
     const now = Date.now();
     const a = ws.deserializeAttachment() || { id: "?", last: 0, at: 0, p: {} };
     if (now - a.at < MIN_GAP) return;                 // 速すぎるのは捨てる
@@ -116,6 +166,48 @@ export class Plaza {
     if (!a.seen) { a.seen = 1; this.seq = 0; this.lastSnap = 0; }   // 新しい人が来たら、すぐ全員にギア・見た目も配る
     ws.serializeAttachment(a);
     if (now - this.lastSnap >= SNAP_GAP) this.snapshot(now);
+  }
+
+  chatMode() {
+    const m = String(this.env.CHAT_MODE || "free").toLowerCase();
+    return m === "off" || m === "preset" ? m : "free";
+  }
+
+  // チャット：検査して、問題なければ部屋の全員に配る（サーバーには保存しません）
+  chat(ws, d) {
+    const a = ws.deserializeAttachment();
+    if (!a) return;
+    const now = Date.now();
+    const rej = (r) => { try { ws.send(JSON.stringify({ t: "cx", r })); } catch {} };
+    const mode = this.chatMode();
+    if (mode === "off") return rej("off");
+    if (!a.seen) return rej("wait");                        // まず位置を送ってから
+    if (a.mu && now < a.mu) return rej("mute");
+    if (now - (a.cat || 0) < CHAT_GAP) return rej("rate");
+    if (!a.cw || now - a.cw > CHAT_WIN) { a.cw = now; a.cn = 0; }
+    if ((a.cn || 0) >= CHAT_WIN_MAX) return rej("rate");
+    const text = cleanChat(d.m);
+    if (!text) return rej("empty");
+    if (mode === "preset" && !PRESETS.includes(text)) return rej("preset");
+    const isPre = PRESETS.includes(text);
+    if (!isPre) {
+      const why = chatBad(text);
+      if (why) {
+        a.bad = (a.bad || 0) + 1;
+        if (a.bad >= 3) { a.mu = now + CHAT_MUTE; a.bad = 0; }
+        ws.serializeAttachment(a);
+        return rej(why);
+      }
+      const key = normTxt(text);
+      if (a.cl === key && now - (a.cat || 0) < 8000) return rej("rate");   // 同じ文のくり返し
+      a.cl = key;
+    }
+    a.cat = now; a.cn = (a.cn || 0) + 1; a.last = now;
+    ws.serializeAttachment(a);
+    let nm = (a.p && a.p.nm) || "プレイヤー";
+    if (chatBad(nm)) nm = "プレイヤー";
+    const out = JSON.stringify({ t: "c", id: a.id, nm, m: text, k: isPre ? 1 : 0 });
+    for (const w of this.ctx.getWebSockets()) { try { w.send(out); } catch {} }
   }
 
   snapshot(now) {
