@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 8;
+const VER = 9;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -46,6 +46,11 @@ function fnv1a(str) {
 }
 
 // ---- ⑦ ボットの動き：本物のプレイヤーの動き（マス目ごとの回数）と、ねらい・反応などの平均の分布を集める
+// ---- ⑧ バックアップ（引き継ぎコード）：ゲームの進みぐあいを預かる。コードは保存せず、コードのハッシュだけで探す
+const BK_KEY = /^ib3d_[a-z0-9_]{1,30}$/, BK_ABC = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const bkNorm = (c) => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+async function bkHash(code) { const b = new TextEncoder().encode("ink3d-bk|" + code); const d = await crypto.subtle.digest("SHA-256", b); return Array.from(new Uint8Array(d), (x) => x.toString(16).padStart(2, "0")).join(""); }
+const bkNewCode = () => { const a = new Uint8Array(12); crypto.getRandomValues(a); return Array.from(a, (x) => BK_ABC[x % 31]).join(""); };
 const MV_CELLS = 96, MV_PH = 3;                                               // 12×8 のマス目 × 試合の前・中・後
 const MV_MT = { acc: [0, 1], fd: [0, 60], sq: [0, 0.8], kpm: [0, 8], dpm: [0, 8], sps: [0, 12] };   // 各指標の範囲（20個の箱に分ける）
 const mvBucket = (v, lo, hi) => Math.max(0, Math.min(19, Math.floor(((v - lo) / (hi - lo)) * 20)));
@@ -70,7 +75,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free") });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
@@ -307,6 +312,7 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS fb(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,cat TEXT,msg TEXT,ver TEXT,env TEXT,iid TEXT,st INT)",
       "CREATE TABLE IF NOT EXISTS mmq(tk TEXT PRIMARY KEY,iid TEXT,md INT,cap INT,t INT,room TEXT,role INT,n INT)",
       "CREATE TABLE IF NOT EXISTS mvh(k TEXT PRIMARY KEY,j TEXT)",
+      "CREATE TABLE IF NOT EXISTS bk(h TEXT PRIMARY KEY,j TEXT,s TEXT,t INT,c INT,n INT)",
       "CREATE TABLE IF NOT EXISTS mvd(id INTEGER PRIMARY KEY,j TEXT)",
     ]) this.sql.exec(q);
   }
@@ -328,6 +334,7 @@ export class Stats {
     this.sql.exec("DELETE FROM errs WHERE last < ?", now - 30 * DAY);                          // 不具合の報告は30日で消えます
     this.sql.exec("DELETE FROM errdev WHERE sig NOT IN (SELECT sig FROM errs)");
     this.sql.exec("DELETE FROM fb WHERE t < ?", now - 90 * DAY);                              // ご意見は90日で消えます
+    this.sql.exec("DELETE FROM bk WHERE t < ?", now - 365 * DAY);                             // バックアップは、365日さわらないと消えます
   }
   admin(request) {
     const k = this.env.ADMIN_KEY;
@@ -389,7 +396,7 @@ export class Stats {
     let body = null;
     if (request.method === "POST") {
       const txt = await request.text();
-      if (txt.length > (P === "/mv" ? 4000 : 2000)) return json({ ok: false, err: "too big" }, 413);   // /mv は、マス目の回数が入るので少し大きめ
+      if (txt.length > (P === "/bk/put" ? 700000 : P === "/mv" ? 4000 : 2000)) return json({ ok: false, err: "too big" }, 413);   // /mv は、マス目の回数が入るので少し大きめ
       try { body = JSON.parse(txt); } catch { return json({ ok: false, err: "bad json" }, 400); }
       if (!body || typeof body !== "object") return json({ ok: false, err: "bad body" }, 400);
     }
@@ -570,6 +577,53 @@ export class Stats {
     if (P === "/mv/stat" && request.method === "GET") {
       const rows = [...this.sql.exec("SELECT k,j FROM mvh")].map((r) => { let n = 0; try { n = JSON.parse(r.j).n | 0; } catch {} return { k: r.k, n }; }).sort((a, b) => b.n - a.n).slice(0, 100);
       return json({ ok: true, rows, total: rows.reduce((a, r) => a + r.n, 0) });
+    }
+
+    // ---- ⑧ バックアップ（引き継ぎコード）
+    if (P === "/bk/put" && request.method === "POST") {
+      const b = body, d = b.data;
+      if (!d || typeof d !== "object" || !d.k || typeof d.k !== "object") return json({ ok: false, err: "bad value" }, 400);
+      let tot = 0; const k = {};
+      for (const key of Object.keys(d.k)) {
+        const v = d.k[key];
+        if (!BK_KEY.test(key) || typeof v !== "string" || v.length > 150000) return json({ ok: false, err: "bad key" }, 400);
+        tot += v.length; k[key] = v;
+      }
+      if (!Object.keys(k).length) return json({ ok: false, err: "empty" }, 400);
+      if (tot > 500000) return json({ ok: false, err: "too big" }, 413);
+      const sm = d.s && typeof d.s === "object" ? d.s : {}, s = {};
+      for (const f of ["c", "g", "l"]) if (typeof sm[f] === "number" && Number.isFinite(sm[f]) && sm[f] >= 0 && sm[f] < 1e12) s[f] = Math.floor(sm[f]);
+      s.v = String(d.ver || "").replace(/[^0-9.]/g, "").slice(0, 12);
+      let code = bkNorm(b.code);
+      if (code) {
+        if (!this.limit(ip, "bkp", Number(this.env.RATE_BK) || 20, 600000)) return json({ ok: false, err: "rate" }, 429);
+        if (code.length !== 12) return json({ ok: false, err: "bad code" }, 400);
+        const h = await bkHash(code), row = [...this.sql.exec("SELECT t FROM bk WHERE h=?", h)][0];
+        if (!row) return json({ ok: false, err: "unknown" }, 404);
+        if (now - row.t < 15000) return json({ ok: false, err: "too fast" }, 429);
+        this.sql.exec("UPDATE bk SET j=?,s=?,t=?,n=n+1 WHERE h=?", JSON.stringify(k), JSON.stringify(s), now, h);
+        return json({ ok: true, t: now });
+      }
+      if (!this.limit(ip, "bkn", Number(this.env.RATE_BKN) || 5, 600000)) return json({ ok: false, err: "rate" }, 429);     // 新しいコードは、10分に5つまで
+      code = bkNewCode();
+      this.sql.exec("INSERT INTO bk(h,j,s,t,c,n) VALUES(?,?,?,?,?,1)", await bkHash(code), JSON.stringify(k), JSON.stringify(s), now, now);
+      return json({ ok: true, code, t: now });
+    }
+    if (P === "/bk/get" && request.method === "POST") {
+      if (!this.limit(ip, "bkg", Number(this.env.RATE_BKG) || 12, 600000)) return json({ ok: false, err: "rate" }, 429);   // 当てずっぽうを防ぐ
+      const code = bkNorm(body.code);
+      if (code.length !== 12) return json({ ok: false, err: "bad code" }, 400);
+      const row = [...this.sql.exec("SELECT j,s,t FROM bk WHERE h=?", await bkHash(code))][0];
+      if (!row) return json({ ok: false, err: "unknown" }, 404);
+      let k = {}, s = {}; try { k = JSON.parse(row.j); s = JSON.parse(row.s); } catch {}
+      return json({ ok: true, data: { k, s }, t: row.t });
+    }
+    if (P === "/bk/del" && request.method === "POST") {
+      if (!this.limit(ip, "bkd", Number(this.env.RATE_BKG) || 12, 600000)) return json({ ok: false, err: "rate" }, 429);
+      const code = bkNorm(body.code);
+      if (code.length !== 12) return json({ ok: false, err: "bad code" }, 400);
+      this.sql.exec("DELETE FROM bk WHERE h=?", await bkHash(code));
+      return json({ ok: true });
     }
 
     // ---- 管理（ADMIN_KEY が設定されているときだけ）
