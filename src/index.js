@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 9;
+const VER = 10;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -75,7 +75,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free") });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
@@ -314,7 +314,12 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS mvh(k TEXT PRIMARY KEY,j TEXT)",
       "CREATE TABLE IF NOT EXISTS bk(h TEXT PRIMARY KEY,j TEXT,s TEXT,t INT,c INT,n INT)",
       "CREATE TABLE IF NOT EXISTS mvd(id INTEGER PRIMARY KEY,j TEXT)",
+      "CREATE TABLE IF NOT EXISTS goal(wk TEXT PRIMARY KEY,kills INT,matches INT,parts INT)",
+      "CREATE TABLE IF NOT EXISTS goaliid(wk TEXT,iid TEXT,n INT,k INT,PRIMARY KEY(wk,iid))",
+      "CREATE TABLE IF NOT EXISTS goalcfg(id INTEGER PRIMARY KEY,j TEXT)",
+      "CREATE TABLE IF NOT EXISTS fr(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,frm TEXT,tov TEXT,key TEXT)",
     ]) this.sql.exec(q);
+    for (const q of ["ALTER TABLE fb ADD COLUMN rp TEXT", "ALTER TABLE fb ADD COLUMN rt INT", "ALTER TABLE mmq ADD COLUMN pk TEXT"]) { try { this.sql.exec(q); } catch {} }   // 列を足す（すでにあるときは、何もしない）
   }
   limit(ip, key, max, ms) {                         // IPの値は保存せず、メモリの中だけで数える
     const now = Date.now(), k = key + "|" + ip, a = (this.rl.get(k) || []).filter(t => now - t < ms);
@@ -334,6 +339,9 @@ export class Stats {
     this.sql.exec("DELETE FROM errs WHERE last < ?", now - 30 * DAY);                          // 不具合の報告は30日で消えます
     this.sql.exec("DELETE FROM errdev WHERE sig NOT IN (SELECT sig FROM errs)");
     this.sql.exec("DELETE FROM fb WHERE t < ?", now - 90 * DAY);                              // ご意見は90日で消えます
+    this.sql.exec("DELETE FROM goal WHERE wk < ?", weekId(now - 8 * 7 * DAY));
+    this.sql.exec("DELETE FROM goaliid WHERE wk < ?", weekId(now - 8 * 7 * DAY));
+    this.sql.exec("DELETE FROM fr WHERE t < ?", now - 30 * 60000);
     this.sql.exec("DELETE FROM bk WHERE t < ?", now - 365 * DAY);                             // バックアップは、365日さわらないと消えます
   }
   admin(request) {
@@ -343,9 +351,35 @@ export class Stats {
     let d = 0; for (let i = 0; i < k.length; i++) d |= k.charCodeAt(i) ^ g.charCodeAt(i);
     return d === 0;
   }
+  // ---- ⑨ みんなの週替わり目標：全員のキル数（または試合数）を足して、目標を超えたら、みんなにごほうび
+  goalCfg() {
+    const d = { kills: { target: 1500, coins: 300 }, matches: { target: 400, coins: 300 } };
+    const row = [...this.sql.exec("SELECT j FROM goalcfg WHERE id=1")][0];
+    let c = null; try { c = row ? JSON.parse(row.j) : null; } catch { c = null; }
+    for (const m of ["kills", "matches"]) if (c && c[m]) { d[m].target = clI(c[m].target, 10, 1000000); d[m].coins = clI(c[m].coins, 0, 5000); }
+    return d;
+  }
+  goalState(now) {
+    const cfg = this.goalCfg(), one = (wk) => {
+      const metric = Math.floor(Date.parse(wk + "T00:00:00Z") / (7 * DAY)) % 2 === 0 ? "kills" : "matches";
+      const r = [...this.sql.exec("SELECT kills,matches,parts FROM goal WHERE wk=?", wk)][0] || { kills: 0, matches: 0, parts: 0 };
+      const total = r[metric] | 0, target = cfg[metric].target;
+      return { wk, metric, total, target, coins: cfg[metric].coins, parts: r.parts | 0, done: total >= target };
+    };
+    const wk = weekId(now);
+    return { ok: true, now, next: Date.parse(wk + "T00:00:00Z") - JST + 6 * 3600000 + 7 * DAY, cur: one(wk), prev: one(weekId(now - 7 * DAY)) };
+  }
+  // ---- ④ 友達だけの部屋：同じ「部屋の鍵」で探した人どうしを、1つの部屋につなぐ
+  mmFormPk(pk, now) {
+    const w = [...this.sql.exec("SELECT tk FROM mmq WHERE pk=? AND room IS NULL AND t>? ORDER BY t ASC", pk, now - 130000)];
+    if (w.length < 2) return;
+    const g = w.slice(0, 8), a = new Uint8Array(5); crypto.getRandomValues(a);
+    const room = Array.from(a, (b) => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[b % 31]).join("");
+    g.forEach((r, i) => this.sql.exec("UPDATE mmq SET room=?,role=?,n=? WHERE tk=?", room, i === 0 ? 1 : 2, g.length, r.tk));
+  }
   // ---- ⑦ クイックマッチ：いま探している人を、2人以上まとめて、1つの部屋コードにつなぐ（待ち行列は45秒で消えます。IPは保存しません）
   mmForm(md, now) {
-    const w = [...this.sql.exec("SELECT tk,t,cap FROM mmq WHERE md=? AND room IS NULL AND t>? ORDER BY t ASC", md, now - 15000)];
+    const w = [...this.sql.exec("SELECT tk,t,cap FROM mmq WHERE md=? AND pk IS NULL AND room IS NULL AND t>? ORDER BY t ASC", md, now - 15000)];
     if (!w.length) return;
     const cap = Math.max(2, Math.min(8, w[0].cap | 0));
     if (w.length >= cap || (w.length >= 2 && now - w[0].t >= 4000)) {
@@ -518,20 +552,21 @@ export class Stats {
       if (!this.limit(ip, "mmj", Number(this.env.RATE_MM) || 8, 60000)) return json({ ok: false, err: "rate" }, 429);   // RATE_MM は動作確認用
       const b = body;
       if (!RE_IID.test(String(b.iid || "")) || !okInt(b.md, 0, 9) || !okInt(b.cap, 2, 8)) return json({ ok: false, err: "bad value" }, 400);
-      this.sql.exec("DELETE FROM mmq WHERE t<?", now - 45000);
+      const pk = typeof b.pk === "string" && /^[A-Z2-9]{5}$/.test(b.pk) ? b.pk : null;                 // 友達だけの部屋の鍵
+      this.sql.exec("DELETE FROM mmq WHERE (pk IS NULL AND t<?) OR (pk IS NOT NULL AND t<?)", now - 45000, now - 130000);
       this.sql.exec("DELETE FROM mmq WHERE iid=?", b.iid);
       const a = new Uint8Array(8); crypto.getRandomValues(a);
       const tk = Array.from(a, (x) => x.toString(16).padStart(2, "0")).join("");
-      this.sql.exec("INSERT INTO mmq(tk,iid,md,cap,t,room,role,n) VALUES(?,?,?,?,?,NULL,0,0)", tk, b.iid, b.md, b.cap, now);
-      this.mmForm(b.md, now);
+      this.sql.exec("INSERT INTO mmq(tk,iid,md,cap,t,room,role,n,pk) VALUES(?,?,?,?,?,NULL,0,0,?)", tk, b.iid, b.md, b.cap, now, pk);
+      if (pk) this.mmFormPk(pk, now); else this.mmForm(b.md, now);
       return json({ ...this.mmState(tk), tk });
     }
     if (P === "/mm/poll" && request.method === "GET") {
       if (!this.limit(ip, "mmp", Number(this.env.RATE_MMP) || 60, 60000)) return json({ ok: false, err: "rate" }, 429);
       const tk = url.searchParams.get("tk") || "";
       if (!/^[0-9a-f]{16}$/.test(tk)) return json({ ok: false, err: "bad value" }, 400);
-      const r = [...this.sql.exec("SELECT md FROM mmq WHERE tk=?", tk)][0];
-      if (r) this.mmForm(r.md, now);
+      const r = [...this.sql.exec("SELECT md,pk FROM mmq WHERE tk=?", tk)][0];
+      if (r) { if (r.pk) this.mmFormPk(r.pk, now); else this.mmForm(r.md, now); }
       return json(this.mmState(tk));
     }
     if (P === "/mm/cancel" && request.method === "POST") {
@@ -626,6 +661,55 @@ export class Stats {
       return json({ ok: true });
     }
 
+    // ---- ⑨ みんなの週替わり目標
+    if (P === "/goal/state" && request.method === "GET") return json(this.goalState(now));
+    if (P === "/goal/add" && request.method === "POST") {
+      const b = body, iid = String(b.iid || "");
+      if (!RE_IID.test(iid) || !okInt(b.kills, 0, 80)) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(iid, "goal", Number(this.env.RATE_GOAL) || 6, 600000)) return json({ ok: false, err: "rate" }, 429);   // 1人が、10分に6回まで
+      const wk = weekId(now);
+      this.sql.exec("INSERT OR IGNORE INTO goal(wk,kills,matches,parts) VALUES(?,0,0,0)", wk);
+      let me = [...this.sql.exec("SELECT n,k FROM goaliid WHERE wk=? AND iid=?", wk, iid)][0];
+      if (!me) { this.sql.exec("INSERT INTO goaliid(wk,iid,n,k) VALUES(?,?,0,0)", wk, iid); this.sql.exec("UPDATE goal SET parts=parts+1 WHERE wk=?", wk); me = { n: 0, k: 0 }; }
+      if (me.n < 200 && me.k < 2500) {                                                              // 1人で目標をうめつくせないように、1週間の上限
+        this.sql.exec("UPDATE goaliid SET n=n+1,k=k+? WHERE wk=? AND iid=?", b.kills, wk, iid);
+        this.sql.exec("UPDATE goal SET kills=kills+?,matches=matches+1 WHERE wk=?", b.kills, wk);
+      }
+      return json(this.goalState(now));
+    }
+    // ---- ④ フレンド：友達コードで、友達だけの部屋にさそう
+    if (P === "/fr/invite" && request.method === "POST") {
+      const b = body, RC = /^[A-HJKMNP-Z2-9]{8}$/;
+      if (!RC.test(String(b.frm || "")) || !RC.test(String(b.to || "")) || b.frm === b.to) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "fri", Number(this.env.RATE_FR) || 12, 600000) || !this.limit(b.frm, "fri", Number(this.env.RATE_FR) || 12, 600000)) return json({ ok: false, err: "rate" }, 429);
+      this.sql.exec("DELETE FROM fr WHERE t<?", now - 10 * 60000);
+      this.sql.exec("DELETE FROM fr WHERE frm=? AND tov=?", b.frm, b.to);
+      if ([...this.sql.exec("SELECT COUNT(*) c FROM fr WHERE tov=?", b.to)][0].c >= 10) return json({ ok: false, err: "busy" }, 429);
+      const a = new Uint8Array(5); crypto.getRandomValues(a);
+      const key = Array.from(a, (x) => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[x % 31]).join("");
+      this.sql.exec("INSERT INTO fr(t,frm,tov,key) VALUES(?,?,?,?)", now, b.frm, b.to, key);
+      return json({ ok: true, key });
+    }
+    if (P === "/fr/inbox" && request.method === "POST") {
+      if (!/^[A-HJKMNP-Z2-9]{8}$/.test(String(body.code || ""))) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "frb", Number(this.env.RATE_FRB) || 30, 600000)) return json({ ok: false, err: "rate" }, 429);
+      const rows = [...this.sql.exec("SELECT id,frm,key,t FROM fr WHERE tov=? AND t>? ORDER BY t DESC LIMIT 10", body.code, now - 10 * 60000)];
+      return json({ ok: true, rows });
+    }
+    if (P === "/fr/del" && request.method === "POST") {
+      if (!/^[A-HJKMNP-Z2-9]{8}$/.test(String(body.code || "")) || !okInt(body.id, 1, 1e12)) return json({ ok: false, err: "bad value" }, 400);
+      this.sql.exec("DELETE FROM fr WHERE id=? AND tov=?", body.id, body.code);
+      return json({ ok: true });
+    }
+    // ---- ⑧ ご意見への返事：自分が送ったご意見と、運営からのお返事を読む
+    if (P === "/fb/mine" && request.method === "POST") {
+      const iid = String(body.iid || "");
+      if (!RE_IID.test(iid)) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "fbm", Number(this.env.RATE_FBM) || 30, 600000)) return json({ ok: false, err: "rate" }, 429);
+      const rows = [...this.sql.exec("SELECT id,t,cat,msg,rp,rt FROM fb WHERE iid=? ORDER BY t DESC LIMIT 20", iid)].map((r) => ({ id: r.id, t: r.t, cat: r.cat, msg: Array.from(String(r.msg || "")).slice(0, 60).join(""), rp: r.rp || null, rt: r.rt || 0 }));
+      return json({ ok: true, rows });
+    }
+
     // ---- 管理（ADMIN_KEY が設定されているときだけ）
     if (P.startsWith("/admin/")) {
       if (!this.admin(request)) return json({ ok: false, err: "forbidden" }, 403);
@@ -644,7 +728,7 @@ export class Stats {
         const st = url.searchParams.get("st"), cat = url.searchParams.get("cat"), w = [], a = [];
         if (st !== null && /^[012]$/.test(st)) { w.push("st=?"); a.push(Number(st)); }
         if (cat && ["idea", "bug", "other"].includes(cat)) { w.push("cat=?"); a.push(cat); }
-        const rows = [...this.sql.exec("SELECT id,t,cat,msg,ver,env,st FROM fb" + (w.length ? " WHERE " + w.join(" AND ") : "") + " ORDER BY t DESC LIMIT 100", ...a)];
+        const rows = [...this.sql.exec("SELECT id,t,cat,msg,ver,env,st,rp,rt FROM fb" + (w.length ? " WHERE " + w.join(" AND ") : "") + " ORDER BY t DESC LIMIT 100", ...a)];
         const cnt = [...this.sql.exec("SELECT st,COUNT(*) c FROM fb GROUP BY st")];
         return json({ ok: true, rows, cnt });
       }
@@ -660,6 +744,20 @@ export class Stats {
       }
       if (P === "/admin/clear-mv" && request.method === "POST") {
         this.sql.exec("DELETE FROM mvh"); this.sql.exec("DELETE FROM mvd");
+        return json({ ok: true });
+      }
+      if (P === "/admin/fb-reply" && request.method === "POST") {
+        if (!okInt(body.id, 1, 1e9)) return json({ ok: false, err: "bad value" }, 400);
+        const text = Array.from(String(body.text == null ? "" : body.text).replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, " ").trim()).slice(0, 200).join("");
+        if (text) this.sql.exec("UPDATE fb SET rp=?,rt=?,st=CASE WHEN st=0 THEN 1 ELSE st END WHERE id=?", text, now, body.id);
+        else this.sql.exec("UPDATE fb SET rp=NULL,rt=NULL WHERE id=?", body.id);
+        return json({ ok: true });
+      }
+      if (P === "/admin/goal-set" && request.method === "POST") {
+        const c = {}; for (const m of ["kills", "matches"]) if (body[m] && okInt(body[m].target, 10, 1000000) && okInt(body[m].coins, 0, 5000)) c[m] = { target: body[m].target, coins: body[m].coins };
+        if (!Object.keys(c).length) return json({ ok: false, err: "bad value" }, 400);
+        const cur = this.goalCfg(); for (const m in c) cur[m] = c[m];
+        this.sql.exec("INSERT INTO goalcfg(id,j) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET j=excluded.j", JSON.stringify(cur));
         return json({ ok: true });
       }
       if (P === "/admin/clear-errs" && request.method === "POST") {
