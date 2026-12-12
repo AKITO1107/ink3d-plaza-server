@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 10;
+const VER = 11;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -65,6 +65,11 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS_PRE });
+    // このサーバーの役割：all＝ひろば＋データ（1台目）／plaza＝ひろばだけ（2台目・予備）／data＝データだけ
+    // 役割の外のページには答えません（2台目にデータがたまって、1台目とバラバラになるのを防ぎます）
+    const role = ["plaza", "data"].includes(String(env.ROLE || "all").toLowerCase()) ? String(env.ROLE).toLowerCase() : "all";
+    const isPlazaPath = url.pathname === "/ws" || url.pathname === "/info";
+    if (url.pathname !== "/health" && ((role === "plaza" && !isPlazaPath) || (role === "data" && isPlazaPath))) return json({ ok: false, err: "not served here", role }, 404);
     // 毎日のギア入荷：日本時間の朝6時に入れかわる「その日の種(seed)」を配る（保存はしません。ゲームがseedから品ぞろえを決めます）
     if (url.pathname === "/shop/today") {
       const now = Number(env.FAKE_NOW) > 0 ? Number(env.FAKE_NOW) : Date.now();
@@ -72,7 +77,7 @@ export default {
       const next = Date.parse(id + "T00:00:00Z") - 3 * 3600 * 1000 + 86400000;
       return json({ ok: true, id, seed: fnv1a("ink3d-shop|" + id + "|" + (env.SHOP_SALT || "")), next, now });
     }
-    if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free") });
+    if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
     if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr)(\/|$)/.test(url.pathname)) {
