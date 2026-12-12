@@ -29,6 +29,9 @@ ALLOWED_ORIGINS = ""
 # ひろばのチャット："free"=自由入力もOK / "preset"=定型文だけ / "off"=チャット停止
 CHAT_MODE = "free"
 
+# このサーバーの役割："all"=ひろば＋データ（1台目）／"plaza"=ひろばだけ（2台目・予備）／"data"=データだけ
+ROLE = "all"
+
 [observability.logs]
 enabled = false
 invocation_logs = true
