@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 12;
+const VER = 13;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -88,7 +88,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
@@ -305,6 +305,13 @@ const weekId = (now) => {                       // 週の区切り：日本時�
 };
 const weekEnd = (id) => Date.parse(id + "T00:00:00Z") - JST + 6 * DAY + 10 * 60 * 1000;  // 日曜0時(日本時間)の10分後
 const clI = (v, lo, hi) => { v = Math.floor(Number(v)); return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo; };
+// ---- ウデマエ（ランクマッチ）：C-〜S+ の11段階、1段階=100点。点数はサーバーが決める（ゲームから送るのは、勝ち負けと強さの設定だけ）
+const UD_START = 150, UD_MAX = 1099, UD_GAP = 45000, UD_DAY = 60;
+const udDelta = (win, st, d) => {
+  const dd = okInt(d, 0, 3) ? d : 1;
+  if (win) return Math.round((10 + Math.min(3, Math.max(0, st)) * 2) * [0.5, 1, 1.2, 1.5][dd]);
+  return -Math.round(8 * [1.5, 1, 0.9, 0.8][dd]);
+};
 const okInt = (v, lo, hi) => typeof v === "number" && Number.isInteger(v) && v >= lo && v <= hi;
 const cleanName = (n) => (typeof n === "string" ? n.replace(/[\u0000-\u001f\u007f<>&"']/g, "").trim().slice(0, 12) : "");
 const RE_IID = /^[A-Za-z0-9_-]{12,40}$/, RE_VID = /^[A-Za-z0-9_-]{6,40}$/, RE_WK = /^\d{4}-\d{2}-\d{2}$/;
@@ -331,6 +338,8 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS goaliid(wk TEXT,iid TEXT,n INT,k INT,PRIMARY KEY(wk,iid))",
       "CREATE TABLE IF NOT EXISTS goalcfg(id INTEGER PRIMARY KEY,j TEXT)",
       "CREATE TABLE IF NOT EXISTS fr(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,frm TEXT,tov TEXT,key TEXT)",
+      "CREATE TABLE IF NOT EXISTS ud(iid TEXT,rule INT,pt INT,st INT,m INT,w INT,t INT,PRIMARY KEY(iid,rule))",
+      "CREATE TABLE IF NOT EXISTS udday(day TEXT,iid TEXT,n INT,PRIMARY KEY(day,iid))",
     ]) this.sql.exec(q);
     for (const q of ["ALTER TABLE fb ADD COLUMN rp TEXT", "ALTER TABLE fb ADD COLUMN rt INT", "ALTER TABLE mmq ADD COLUMN pk TEXT"]) { try { this.sql.exec(q); } catch {} }   // 列を足す（すでにあるときは、何もしない）
   }
@@ -349,6 +358,8 @@ export class Stats {
     this.sql.exec("DELETE FROM fest WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM fest_final WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM day_cnt WHERE day < ?", new Date(now - 60 * DAY).toISOString().slice(0, 10));
+    this.sql.exec("DELETE FROM ud WHERE t < ?", now - 180 * DAY);                                // ウデマエは、180日あそばないと消えます
+    this.sql.exec("DELETE FROM udday WHERE day < ?", new Date(now - 3 * DAY).toISOString().slice(0, 10));
     this.sql.exec("DELETE FROM errs WHERE last < ?", now - 30 * DAY);                          // 不具合の報告は30日で消えます
     this.sql.exec("DELETE FROM errdev WHERE sig NOT IN (SELECT sig FROM errs)");
     this.sql.exec("DELETE FROM fb WHERE t < ?", now - 90 * DAY);                              // ご意見は90日で消えます
@@ -498,6 +509,40 @@ export class Stats {
         }
       }
       return json(out);
+    }
+
+    // ---- ウデマエ（ランクマッチ）
+    if (P === "/ud" && request.method === "POST") {
+      const b = body;
+      if (!RE_IID.test(String(b.iid || "")) || !okInt(b.rule, 2, 9) || !okInt(b.w, 0, 1) || !okInt(b.d, 0, 3)) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "ud", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const day = new Date(now).toISOString().slice(0, 10);
+      const last = [...this.sql.exec("SELECT MAX(t) t FROM ud WHERE iid=?", b.iid)][0];
+      if (last && last.t && now - last.t < UD_GAP) return json({ ok: false, err: "too fast" }, 429);          // 1試合が終わる前の報告は受けつけない
+      const dn = [...this.sql.exec("SELECT n FROM udday WHERE day=? AND iid=?", day, b.iid)][0];
+      if (dn && dn.n >= UD_DAY) return json({ ok: false, err: "daily limit" }, 429);
+      const cur = [...this.sql.exec("SELECT pt,st,m,w FROM ud WHERE iid=? AND rule=?", b.iid, b.rule)][0] || { pt: UD_START, st: 0, m: 0, w: 0 };
+      const delta = udDelta(b.w === 1, cur.st, b.d);
+      const pt = Math.max(0, Math.min(UD_MAX, cur.pt + delta));
+      const st = b.w === 1 ? (cur.st > 0 ? cur.st + 1 : 1) : (cur.st < 0 ? cur.st - 1 : -1);
+      this.sql.exec("INSERT INTO ud(iid,rule,pt,st,m,w,t) VALUES(?,?,?,?,?,?,?) ON CONFLICT(iid,rule) DO UPDATE SET pt=excluded.pt,st=excluded.st,m=excluded.m,w=excluded.w,t=excluded.t", b.iid, b.rule, pt, st, cur.m + 1, cur.w + b.w, now);
+      this.sql.exec("INSERT INTO udday(day,iid,n) VALUES(?,?,1) ON CONFLICT(day,iid) DO UPDATE SET n=n+1", day, b.iid);
+      return json({ ok: true, rule: b.rule, pt, delta: pt - cur.pt, st, m: cur.m + 1, w: cur.w + b.w });
+    }
+    if (P === "/ud" && request.method === "GET") {
+      const iid = url.searchParams.get("iid") || "";
+      if (!RE_IID.test(iid)) return json({ ok: false, err: "bad iid" }, 400);
+      const rows = [];
+      for (const r of this.sql.exec("SELECT rule,pt,st,m,w FROM ud WHERE iid=? ORDER BY rule", iid)) {
+        let top = null;
+        if (r.m >= 3) {
+          const tot = [...this.sql.exec("SELECT COUNT(*) c FROM ud WHERE rule=? AND m>=3", r.rule)][0].c;
+          const up = [...this.sql.exec("SELECT COUNT(*) c FROM ud WHERE rule=? AND m>=3 AND pt>?", r.rule, r.pt)][0].c;
+          if (tot > 0) top = Math.max(1, Math.min(100, Math.ceil(((up + 1) / tot) * 100)));
+        }
+        rows.push({ rule: r.rule, pt: r.pt, st: r.st, m: r.m, w: r.w, top });
+      }
+      return json({ ok: true, rows });
     }
 
     // ---- ③b フェスの集計
