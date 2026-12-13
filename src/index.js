@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 13;
+const VER = 15;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -88,7 +88,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
@@ -306,6 +306,9 @@ const weekId = (now) => {                       // 週の区切り：日本時�
 const weekEnd = (id) => Date.parse(id + "T00:00:00Z") - JST + 6 * DAY + 10 * 60 * 1000;  // 日曜0時(日本時間)の10分後
 const clI = (v, lo, hi) => { v = Math.floor(Number(v)); return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo; };
 // ---- ウデマエ（ランクマッチ）：C-〜S+ の11段階、1段階=100点。点数はサーバーが決める（ゲームから送るのは、勝ち負けと強さの設定だけ）
+// ---- 不正対策：試合のしるし（トークン）。試合が始まるときにサーバーが発行し、結果を送るときに添える。
+//      発行から MT_MIN 秒たっていない・一度使った・別の端末のものは、受けつけない。おかしな報告が5回たまると、ランキングから外れる
+const MT_MIN = 40, MT_MAX = 40 * 60, MT_NEW_GAP = 15000, SUS_HIDE = 5;
 const UD_START = 150, UD_MAX = 1099, UD_GAP = 45000, UD_DAY = 60;
 const udDelta = (win, st, d) => {
   const dd = okInt(d, 0, 3) ? d : 1;
@@ -340,6 +343,10 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS fr(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,frm TEXT,tov TEXT,key TEXT)",
       "CREATE TABLE IF NOT EXISTS ud(iid TEXT,rule INT,pt INT,st INT,m INT,w INT,t INT,PRIMARY KEY(iid,rule))",
       "CREATE TABLE IF NOT EXISTS udday(day TEXT,iid TEXT,n INT,PRIMARY KEY(day,iid))",
+      "CREATE TABLE IF NOT EXISTS mtk(tk TEXT PRIMARY KEY,iid TEXT,t INT,used INT)",
+      "CREATE TABLE IF NOT EXISTS sus(iid TEXT PRIMARY KEY,n INT,last INT,why TEXT)",
+      "CREATE TABLE IF NOT EXISTS usage_log(day TEXT,k TEXT,n INT,PRIMARY KEY(day,k))",
+      "CREATE TABLE IF NOT EXISTS board(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,kind TEXT,a INT,b TEXT)",
     ]) this.sql.exec(q);
     for (const q of ["ALTER TABLE fb ADD COLUMN rp TEXT", "ALTER TABLE fb ADD COLUMN rt INT", "ALTER TABLE mmq ADD COLUMN pk TEXT"]) { try { this.sql.exec(q); } catch {} }   // 列を足す（すでにあるときは、何もしない）
   }
@@ -359,6 +366,10 @@ export class Stats {
     this.sql.exec("DELETE FROM fest_final WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM day_cnt WHERE day < ?", new Date(now - 60 * DAY).toISOString().slice(0, 10));
     this.sql.exec("DELETE FROM ud WHERE t < ?", now - 180 * DAY);                                // ウデマエは、180日あそばないと消えます
+    this.sql.exec("DELETE FROM board WHERE t < ?", now - 7 * DAY);                              // 掲示板は、7日で消えます
+    this.sql.exec("DELETE FROM usage_log WHERE day < ?", new Date(now - 30 * DAY).toISOString().slice(0, 10));
+    this.sql.exec("DELETE FROM mtk WHERE t < ?", now - DAY);                                     // 試合のしるしは、1日で消えます
+    this.sql.exec("DELETE FROM sus WHERE last < ?", now - 30 * DAY);
     this.sql.exec("DELETE FROM udday WHERE day < ?", new Date(now - 3 * DAY).toISOString().slice(0, 10));
     this.sql.exec("DELETE FROM errs WHERE last < ?", now - 30 * DAY);                          // 不具合の報告は30日で消えます
     this.sql.exec("DELETE FROM errdev WHERE sig NOT IN (SELECT sig FROM errs)");
@@ -367,6 +378,35 @@ export class Stats {
     this.sql.exec("DELETE FROM goaliid WHERE wk < ?", weekId(now - 8 * 7 * DAY));
     this.sql.exec("DELETE FROM fr WHERE t < ?", now - 30 * 60000);
     this.sql.exec("DELETE FROM bk WHERE t < ?", now - 365 * DAY);                             // バックアップは、365日さわらないと消えます
+  }
+  // ---- 使用量の数え（Cloudflare の無料枠が見えるように）。メモリにためて、30秒か20回ごとにまとめて書く（1回ごとに書くと、書き込みが倍になるため）
+  bump(g, now) {
+    const k = new Date(now).toISOString().slice(0, 10) + "|" + g;      // 日付は世界時間（無料枠のリセットと同じ）
+    this.ub = this.ub || {}; this.ub[k] = (this.ub[k] || 0) + 1; this.ubn = (this.ubn || 0) + 1;
+    if (this.ubn >= 20 || now - (this.ubt || 0) > 30000) this.flushUse(now);
+  }
+  flushUse(now) {
+    for (const [k, n] of Object.entries(this.ub || {})) { const i = k.indexOf("|"); this.sql.exec("INSERT INTO usage_log(day,k,n) VALUES(?,?,?) ON CONFLICT(day,k) DO UPDATE SET n=n+excluded.n", k.slice(0, i), k.slice(i + 1), n); }
+    this.ub = {}; this.ubn = 0; this.ubt = now;
+  }
+  flag(iid, why, now) {                              // おかしな報告を数える（5回で、ランキングとウデマエの順位から外す）
+    if (!RE_IID.test(String(iid || ""))) return;
+    this.sql.exec("INSERT INTO sus(iid,n,last,why) VALUES(?,1,?,?) ON CONFLICT(iid) DO UPDATE SET n=n+1,last=excluded.last,why=excluded.why", iid, now, String(why).slice(0, 60));
+    const r = [...this.sql.exec("SELECT n FROM sus WHERE iid=?", iid)][0];
+    if (r && r.n >= SUS_HIDE) this.sql.exec("INSERT OR IGNORE INTO hidden(iid) VALUES(?)", iid);
+  }
+  tkCheck(b, bit, now, strict) {                     // null=しるしなしで通す／{ok,e}=合格(e=発行からの秒数)／{err,st}=不合格
+    const tk = typeof b.tk === "string" ? b.tk : "";
+    if (!tk) return strict ? { err: "token", st: 400 } : null;
+    if (!/^[A-Za-z0-9-]{16,40}$/.test(tk)) return { err: "token", st: 400 };
+    const r = [...this.sql.exec("SELECT iid,t,used FROM mtk WHERE tk=?", tk)][0];
+    if (!r || r.iid !== b.iid) { this.flag(b.iid, "bad token", now); return { err: "token", st: 400 }; }
+    if (r.used & bit) return { err: "token used", st: 409 };                    // 同じしるしの2回目は断るだけ（通信の再送でも起きるので、数えない）
+    const e = (now - r.t) / 1000;
+    if (e < MT_MIN) { this.flag(b.iid, "too short " + Math.round(e), now); return { err: "too short", st: 429 }; }
+    if (e > MT_MAX) return { err: "token expired", st: 400 };
+    this.sql.exec("UPDATE mtk SET used=used|? WHERE tk=?", bit, tk);
+    return { ok: true, e };
   }
   admin(request) {
     const k = this.env.ADMIN_KEY;
@@ -451,6 +491,7 @@ export class Stats {
   async fetch(request) {
     const url = new URL(request.url), now = this.env.FAKE_NOW ? Number(this.env.FAKE_NOW) : Date.now(), ip = request.headers.get("x-ip") || "?", P = url.pathname;   // FAKE_NOW は、動作確認用（ふだんは設定しない）
     this.prune(now);
+    if (!P.startsWith("/admin/")) this.bump((P.split("/")[1] || "root").slice(0, 12), now);
     let body = null;
     if (request.method === "POST") {
       const txt = await request.text();
@@ -489,6 +530,9 @@ export class Stats {
       const b = body;
       if (!RE_IID.test(String(b.iid || "")) || !okInt(b.w, 0, 1) || !okInt(b.k, 0, 40) || !okInt(b.p, 0, 100)) return json({ ok: false, err: "bad value" }, 400);
       if (!this.limit(ip, "rank", 12, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const tv = this.tkCheck(b, 1, now, String(this.env.RANK_TOKEN || "") === "1");   // RANK_TOKEN=1 にすると、しるしなしの報告は受けつけない（ふだんは、古いゲームの画面も通す）
+      if (tv && tv.err) return json({ ok: false, err: tv.err }, tv.st);
+      if (tv && tv.ok && b.k > 3 + Math.floor(tv.e / 2.5)) { this.flag(b.iid, "kills " + b.k + " in " + Math.round(tv.e) + "s", now); return json({ ok: false, err: "implausible" }, 400); }
       const wk = weekId(now), name = cleanName(b.name) || "名無し";
       if ([...this.sql.exec("SELECT 1 FROM hidden WHERE iid=?", b.iid)].length) return json({ ok: true, hidden: true });
       const cur = [...this.sql.exec("SELECT m,t FROM rk WHERE wk=? AND iid=?", wk, b.iid)][0];
@@ -511,11 +555,31 @@ export class Stats {
       return json(out);
     }
 
+    // ---- ひろばの掲示板（名前なしのニュース。ウデマエの昇格と、今週のトップの数字）
+    if (P === "/board" && request.method === "GET") {
+      const items = [...this.sql.exec("SELECT t,kind,a,b FROM board WHERE t>? ORDER BY t DESC LIMIT 20", now - 3 * DAY)];
+      const top = [...this.sql.exec("SELECT COUNT(*) n, MAX(w) w, MAX(k) k, MAX(m) m FROM rk WHERE wk=? AND iid NOT IN (SELECT iid FROM hidden)", weekId(now))][0] || {};
+      return json({ ok: true, now, items, top: { n: top.n | 0, w: top.w | 0, k: top.k | 0, m: top.m | 0 } });
+    }
+
+    // ---- 試合のしるし（試合の開始を、サーバーが覚えておく）
+    if (P === "/mt/start" && request.method === "POST") {
+      if (!RE_IID.test(String(body.iid || ""))) return json({ ok: false, err: "bad iid" }, 400);
+      if (!this.limit(ip, "mt", 20, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const last = [...this.sql.exec("SELECT MAX(t) t FROM mtk WHERE iid=?", body.iid)][0];
+      if (last && last.t && now - last.t < MT_NEW_GAP) return json({ ok: false, err: "too fast" }, 429);
+      const tk = crypto.randomUUID();
+      this.sql.exec("INSERT INTO mtk(tk,iid,t,used) VALUES(?,?,?,0)", tk, body.iid, now);
+      return json({ ok: true, tk, min: MT_MIN });
+    }
+
     // ---- ウデマエ（ランクマッチ）
     if (P === "/ud" && request.method === "POST") {
       const b = body;
       if (!RE_IID.test(String(b.iid || "")) || !okInt(b.rule, 2, 9) || !okInt(b.w, 0, 1) || !okInt(b.d, 0, 3)) return json({ ok: false, err: "bad value" }, 400);
       if (!this.limit(ip, "ud", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const tv = this.tkCheck(b, 2, now, true);                                  // ウデマエは、試合のしるしが必ず要る
+      if (tv && tv.err) return json({ ok: false, err: tv.err }, tv.st);
       const day = new Date(now).toISOString().slice(0, 10);
       const last = [...this.sql.exec("SELECT MAX(t) t FROM ud WHERE iid=?", b.iid)][0];
       if (last && last.t && now - last.t < UD_GAP) return json({ ok: false, err: "too fast" }, 429);          // 1試合が終わる前の報告は受けつけない
@@ -527,6 +591,11 @@ export class Stats {
       const st = b.w === 1 ? (cur.st > 0 ? cur.st + 1 : 1) : (cur.st < 0 ? cur.st - 1 : -1);
       this.sql.exec("INSERT INTO ud(iid,rule,pt,st,m,w,t) VALUES(?,?,?,?,?,?,?) ON CONFLICT(iid,rule) DO UPDATE SET pt=excluded.pt,st=excluded.st,m=excluded.m,w=excluded.w,t=excluded.t", b.iid, b.rule, pt, st, cur.m + 1, cur.w + b.w, now);
       this.sql.exec("INSERT INTO udday(day,iid,n) VALUES(?,?,1) ON CONFLICT(day,iid) DO UPDATE SET n=n+1", day, b.iid);
+      const ri = Math.floor(pt / 100), oi = Math.floor(cur.pt / 100);                              // A+・S・S+ に上がったら、掲示板にのせる（名前なし。同じ知らせは10分に1回まで）
+      if (ri > oi && ri >= 8) {
+        const lab = ["C-", "C", "C+", "B-", "B", "B+", "A-", "A", "A+", "S", "S+"][Math.min(10, ri)];
+        if (![...this.sql.exec("SELECT 1 FROM board WHERE kind='ud' AND a=? AND b=? AND t>?", b.rule, lab, now - 600000)].length) this.sql.exec("INSERT INTO board(t,kind,a,b) VALUES(?,'ud',?,?)", now, b.rule, lab);
+      }
       return json({ ok: true, rule: b.rule, pt, delta: pt - cur.pt, st, m: cur.m + 1, w: cur.w + b.w });
     }
     if (P === "/ud" && request.method === "GET") {
@@ -536,8 +605,8 @@ export class Stats {
       for (const r of this.sql.exec("SELECT rule,pt,st,m,w FROM ud WHERE iid=? ORDER BY rule", iid)) {
         let top = null;
         if (r.m >= 3) {
-          const tot = [...this.sql.exec("SELECT COUNT(*) c FROM ud WHERE rule=? AND m>=3", r.rule)][0].c;
-          const up = [...this.sql.exec("SELECT COUNT(*) c FROM ud WHERE rule=? AND m>=3 AND pt>?", r.rule, r.pt)][0].c;
+          const tot = [...this.sql.exec("SELECT COUNT(*) c FROM ud WHERE rule=? AND m>=3 AND iid NOT IN (SELECT iid FROM hidden)", r.rule)][0].c;
+          const up = [...this.sql.exec("SELECT COUNT(*) c FROM ud WHERE rule=? AND m>=3 AND pt>? AND iid NOT IN (SELECT iid FROM hidden)", r.rule, r.pt)][0].c;
           if (tot > 0) top = Math.max(1, Math.min(100, Math.ceil(((up + 1) / tot) * 100)));
         }
         rows.push({ rule: r.rule, pt: r.pt, st: r.st, m: r.m, w: r.w, top });
@@ -562,7 +631,9 @@ export class Stats {
       if (!RE_WK.test(wk)) return json({ ok: false, err: "bad week" }, 400);
       const fin = [...this.sql.exec("SELECT j FROM fest_final WHERE wk=?", wk)][0];
       if (fin) return json({ ok: true, final: true, T: JSON.parse(fin.j) });
-      const T = this.festT(wk);
+      let T;
+      if (this.ftc && this.ftc.wk === wk && now - this.ftc.t < 20000) T = this.ftc.T;                // 速報は20秒ためておく（見る人が多くても、集計は20秒に1回）
+      else { T = this.festT(wk); this.ftc = { wk, t: now, T }; }
       if (now > weekEnd(wk)) { this.sql.exec("INSERT OR IGNORE INTO fest_final(wk,j) VALUES(?,?)", wk, JSON.stringify(T)); return json({ ok: true, final: true, T }); }
       return json({ ok: true, final: false, T });
     }
@@ -775,6 +846,23 @@ export class Stats {
         const wk = url.searchParams.get("week") === "prev" ? weekId(now - 7 * DAY) : weekId(now);
         const rows = [...this.sql.exec("SELECT iid,name,m,w,k,p,(iid IN (SELECT iid FROM hidden)) h FROM rk WHERE wk=? ORDER BY m DESC LIMIT 60", wk)];
         return json({ ok: true, week: wk, rows });
+      }
+      if (P === "/admin/sus" && request.method === "GET") {
+        const rows = [...this.sql.exec("SELECT iid,n,last,why,(iid IN (SELECT iid FROM hidden)) h FROM sus ORDER BY n DESC, last DESC LIMIT 60")];
+        const tk = [...this.sql.exec("SELECT COUNT(*) c, COALESCE(SUM(used>0),0) u FROM mtk WHERE t>?", now - DAY)][0];
+        const hid = [...this.sql.exec("SELECT COUNT(*) c FROM hidden")][0].c;
+        return json({ ok: true, hideAt: SUS_HIDE, rows, tk: { issued: tk.c, used: tk.u }, hidden: hid, strict: String(this.env.RANK_TOKEN || "") === "1" });
+      }
+      if (P === "/admin/usage" && request.method === "GET") {
+        this.flushUse(now);
+        const rows = [...this.sql.exec("SELECT day,k,n FROM usage_log WHERE day>=? ORDER BY day DESC", new Date(now - 13 * DAY).toISOString().slice(0, 10))];
+        return json({ ok: true, today: new Date(now).toISOString().slice(0, 10), rows, db: this.sql.databaseSize == null ? null : this.sql.databaseSize, limit: { req: 100000 } });
+      }
+      if (P === "/admin/sus-clear" && request.method === "POST") {
+        if (!RE_IID.test(String(body.iid || ""))) return json({ ok: false, err: "bad iid" }, 400);
+        this.sql.exec("DELETE FROM sus WHERE iid=?", body.iid);
+        if (body.unhide === true) this.sql.exec("DELETE FROM hidden WHERE iid=?", body.iid);
+        return json({ ok: true });
       }
       if ((P === "/admin/hide" || P === "/admin/unhide") && request.method === "POST") {
         if (!RE_IID.test(String(body.iid || ""))) return json({ ok: false, err: "bad iid" }, 400);
