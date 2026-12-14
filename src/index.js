@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 17;
+const VER = 18;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -74,9 +74,9 @@ export default {
     const role = ["plaza", "data"].includes(String(env.ROLE || "all").toLowerCase()) ? String(env.ROLE).toLowerCase() : "all";
     const P0 = url.pathname;
     const isPlazaPath = P0 === "/ws" || P0 === "/info";
-    const isLive = /^\/(mm|lfm|spec)(\/|$)/.test(P0);
+    const isLive = /^\/(mm|lfm|spec|pr)(\/|$)/.test(P0);
     const isLight = P0 === "/rot" || P0 === "/shop/today" || P0 === "/health";
-    const isSubAdmin = /^\/admin\/(live|usage|alerts|alert-test)$/.test(P0);          // 2台目でも、使用量・通知・ライブの状態は運営が見られる
+    const isSubAdmin = /^\/admin\/(live|usage|alerts|alert-test|ccu)$/.test(P0);          // 2台目でも、使用量・通知・ライブの状態は運営が見られる
     if (role === "plaza" && !(isPlazaPath || isLive || isLight || isSubAdmin)) return json({ ok: false, err: "not served here", role }, 404);
     if (role === "data" && isPlazaPath) return json({ ok: false, err: "not served here", role }, 404);
     // 毎日のギア入荷：日本時間の朝6時に入れかわる「その日の種(seed)」を配る（保存はしません。ゲームがseedから品ぞろえを決めます）
@@ -97,7 +97,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role, serves: role === "plaza" ? ["plaza", "live", "clock", "shop"] : role === "data" ? ["data", "live", "clock", "shop"] : ["plaza", "live", "data", "clock", "shop"] });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
@@ -319,6 +319,34 @@ const clI = (v, lo, hi) => { v = Math.floor(Number(v)); return Number.isFinite(v
 //      発行から MT_MIN 秒たっていない・一度使った・別の端末のものは、受けつけない。おかしな報告が5回たまると、ランキングから外れる
 const LFM_LIFE = 90000, SPEC_LIFE = 8000, SPEC_MAX = 200;   // 待ち合わせの札は90秒（クイックマッチの待ち時間と同じ）、観戦のデータは8秒で古くなる
 const vnum = (v) => { const m = /^(\d{1,3})\.(\d{1,3})$/.exec(String(v || "")); return m ? Number(m[1]) * 1000 + Number(m[2]) : null; };
+// ---- 週末イベント：日本時間の土曜0:00〜日曜24:00。みんなの試合数の合計が目標に届くと、参加した人に報酬
+const wevInfo = (now) => {
+  const j = new Date(now + 9 * 3600000), dow = j.getUTCDay();                  // 0=日 … 6=土
+  const back = dow === 6 ? 0 : dow === 0 ? 1 : dow + 1;                        // 直近の土曜までの日数
+  const start = Date.UTC(j.getUTCFullYear(), j.getUTCMonth(), j.getUTCDate() - back) - 9 * 3600000;
+  return { on: now >= start && now < start + 2 * 86400000, wk: new Date(start + 9 * 3600000).toISOString().slice(0, 10), start, end: start + 2 * 86400000, next: start + 7 * 86400000 };
+};
+// ---- 大会（シングルエリミネーション）：w = null(未決) / 0(a勝ち) / 1(b勝ち) / -1(不戦で両方なし)、a・b = 選手 / null(空き) / 未設定(前の試合待ち)
+const tResolve = (R) => {
+  let ch = true;
+  while (ch) {
+    ch = false;
+    for (let r = 0; r < R.length; r++) for (let i = 0; i < R[r].length; i++) {
+      const m = R[r][i];
+      if (r > 0) for (const s of [0, 1]) { const f = R[r - 1][i * 2 + s], key = s ? "b" : "a"; if (m[key] === undefined && f.w !== null && f.w !== undefined) { m[key] = f.w === -1 ? null : (f.w === 0 ? f.a : f.b); ch = true; } }
+      if ((m.w === null || m.w === undefined) && m.a !== undefined && m.b !== undefined) {
+        if (m.a === null && m.b === null) { m.w = -1; ch = true; } else if (m.a === null) { m.w = 1; ch = true; } else if (m.b === null) { m.w = 0; ch = true; }
+      }
+    }
+  }
+};
+const tBuild = (players, size) => {
+  const R = [Array.from({ length: size / 2 }, (_, i) => ({ a: players[2 * i] || null, b: players[2 * i + 1] || null, w: null }))];
+  for (let n = size / 4; n >= 1; n /= 2) R.push(Array.from({ length: n }, () => ({ w: null })));
+  tResolve(R);
+  return R;
+};
+const tPub = (R) => R.map((rd) => rd.map((m) => ({ a: m.a === undefined ? undefined : (m.a ? { nm: m.a.nm } : null), b: m.b === undefined ? undefined : (m.b ? { nm: m.b.nm } : null), w: m.w == null ? null : m.w })));
 const MT_MIN = 40, MT_MAX = 40 * 60, MT_NEW_GAP = 15000, SUS_HIDE = 5;
 const UD_START = 150, UD_MAX = 1099, UD_GAP = 45000, UD_DAY = 60;
 const udDelta = (win, st, d) => {
@@ -362,6 +390,11 @@ export class Stats {
       "CREATE INDEX IF NOT EXISTS errlog_t ON errlog(t)",
       "CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,kind TEXT,msg TEXT)",
       "CREATE TABLE IF NOT EXISTS lfm(iid TEXT PRIMARY KEY,nm TEXT,pk TEXT,t INT,rule INT)",
+      "CREATE TABLE IF NOT EXISTS ccu(t INT PRIMARY KEY,n INT,m INT,pl INT)",
+      "CREATE TABLE IF NOT EXISTS wev(wk TEXT,iid TEXT,n INT,c INT,PRIMARY KEY(wk,iid))",
+      "CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY,v TEXT)",
+      "CREATE TABLE IF NOT EXISTS tour(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,t0 INT,size INT,st TEXT,j TEXT,c INT)",
+      "CREATE TABLE IF NOT EXISTS tourp(tid INT,iid TEXT,nm TEXT,PRIMARY KEY(tid,iid))",
       "CREATE TABLE IF NOT EXISTS board(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,kind TEXT,a INT,b TEXT)",
     ]) this.sql.exec(q);
     for (const q of ["ALTER TABLE fb ADD COLUMN rp TEXT", "ALTER TABLE fb ADD COLUMN rt INT", "ALTER TABLE mmq ADD COLUMN pk TEXT"]) { try { this.sql.exec(q); } catch {} }   // 列を足す（すでにあるときは、何もしない）
@@ -382,6 +415,9 @@ export class Stats {
     this.sql.exec("DELETE FROM fest_final WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM day_cnt WHERE day < ?", new Date(now - 60 * DAY).toISOString().slice(0, 10));
     this.sql.exec("DELETE FROM ud WHERE t < ?", now - 180 * DAY);                                // ウデマエは、180日あそばないと消えます
+    this.sql.exec("DELETE FROM ccu WHERE t < ?", now - 14 * DAY);
+    this.sql.exec("DELETE FROM wev WHERE wk < ?", new Date(now - 30 * DAY).toISOString().slice(0, 10));
+    this.sql.exec("DELETE FROM tour WHERE c < ?", now - 60 * DAY);
     this.sql.exec("DELETE FROM errlog WHERE t < ?", now - 3 * DAY);
     this.sql.exec("DELETE FROM alerts WHERE t < ?", now - 30 * DAY);
     this.sql.exec("DELETE FROM lfm WHERE t < ?", now - LFM_LIFE);
@@ -408,6 +444,7 @@ export class Stats {
   flushUse(now) {
     for (const [k, n] of Object.entries(this.ub || {})) { const i = k.indexOf("|"); this.sql.exec("INSERT INTO usage_log(day,k,n) VALUES(?,?,?) ON CONFLICT(day,k) DO UPDATE SET n=n+excluded.n", k.slice(0, i), k.slice(i + 1), n); }
     this.ub = {}; this.ubn = 0; this.ubt = now;
+    try { this.sampleCcu(now); } catch (e) { /* 人数の記録で失敗しても止めない */ }
     this.checkAlerts(now);
   }
   // ---- 異常の通知（ntfy）：環境変数 NTFY_TOPIC があるときだけ送る。通信があったとき（30秒ごとの書き込みのとき）に確認する
@@ -428,6 +465,25 @@ export class Stats {
     const tp = String(this.env.NTFY_TOPIC || "");
     if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) fetch("https://ntfy.sh/" + tp, { method: "POST", body: String(msg).slice(0, 200), headers: { Title: "Ink3D", Tags: "warning" } }).catch(() => {});
     return /^[A-Za-z0-9_-]{6,64}$/.test(tp);
+  }
+  getMin(now) {                                                // 最低バージョン（30秒ためておく）
+    if (this.mvc && now - this.mvc.t < 30000) return this.mvc.v;
+    const r = [...this.sql.exec("SELECT v FROM cfg WHERE k='minver'")][0];
+    this.mvc = { t: now, v: r ? r.v : "" };
+    return this.mvc.v;
+  }
+  verOk(b, now) {                                              // バージョンを送ってこない古い画面も、断る
+    const mv = this.getMin(now);
+    if (!mv) return true;
+    const a = vnum(b && b.v), m = vnum(mv);
+    return a != null && m != null && a >= m;
+  }
+  sampleCcu(now) {                                             // 5分ごとに、いまのオンラインの人数を1行だけ記録する
+    if (!this.pres || now - (this.ccuT || 0) < 300000) return;
+    this.ccuT = now;
+    let n = 0, m = 0, pl = 0;
+    for (const [k, v] of this.pres) { if (now - v.t > 420000) { this.pres.delete(k); continue; } n++; if (v.st === "m") m++; else if (v.st === "p") pl++; }
+    this.sql.exec("INSERT OR REPLACE INTO ccu(t,n,m,pl) VALUES(?,?,?,?)", Math.floor(now / 300000) * 300000, n, m, pl);
   }
   flag(iid, why, now) {                              // おかしな報告を数える（5回で、ランキングとウデマエの順位から外す）
     if (!RE_IID.test(String(iid || ""))) return;
@@ -570,6 +626,7 @@ export class Stats {
       const b = body;
       if (!RE_IID.test(String(b.iid || "")) || !okInt(b.w, 0, 1) || !okInt(b.k, 0, 40) || !okInt(b.p, 0, 100)) return json({ ok: false, err: "bad value" }, 400);
       if (!this.limit(ip, "rank", 12, 60000)) return json({ ok: false, err: "rate" }, 429);
+      if (!this.verOk(b, now)) return json({ ok: false, err: "update", minver: this.getMin(now) }, 426);
       const tv = this.tkCheck(b, 1, now, String(this.env.RANK_TOKEN || "") === "1");   // RANK_TOKEN=1 にすると、しるしなしの報告は受けつけない（ふだんは、古いゲームの画面も通す）
       if (tv && tv.err) return json({ ok: false, err: tv.err }, tv.st);
       if (tv && tv.ok && b.k > 3 + Math.floor(tv.e / 2.5)) { this.flag(b.iid, "kills " + b.k + " in " + Math.round(tv.e) + "s", now); return json({ ok: false, err: "implausible" }, 400); }
@@ -610,6 +667,91 @@ export class Stats {
         .filter((r) => { if (v == null) return !r.v0 && !r.v1; const a = vnum(r.v0), b = vnum(r.v1); return (a == null || v >= a) && (b == null || v <= b); })
         .slice(0, 3).map((r) => ({ id: r.id, tx: r.tx }));
       return json({ ok: true, items: rows });
+    }
+
+    // ---- フレンドの「いま何してる」（メモリだけ。自分でオンにした人だけ、フレンドコードも一緒に送る）
+    if (P === "/pr" && request.method === "POST") {
+      const b = body;
+      if (!RE_IID.test(String(b.iid || "")) || !["t", "p", "m"].includes(b.st) || (b.code != null && b.code !== "" && !/^[A-Z0-9]{8}$/.test(String(b.code)))) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "pr", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
+      this.pres = this.pres || new Map();
+      const cur = this.pres.get(b.iid);
+      if (cur && now - cur.t < 15000 && cur.st === b.st && cur.code === (b.code || "")) return json({ ok: true, skip: true });
+      if (!cur && this.pres.size >= 5000) return json({ ok: false, err: "full" }, 503);
+      this.pres.set(b.iid, { t: now, st: b.st, code: b.code || "" });
+      return json({ ok: true });
+    }
+    if (P === "/pr" && request.method === "GET") {
+      if (!this.limit(ip, "prg", 60, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const want = new Set(String(url.searchParams.get("codes") || "").split(",").filter((c) => /^[A-Z0-9]{8}$/.test(c)).slice(0, 30));
+      const out = {};
+      if (this.pres && want.size) for (const v of this.pres.values()) if (v.code && want.has(v.code) && now - v.t < 300000) out[v.code] = { st: v.st, age: Math.round((now - v.t) / 1000) };
+      return json({ ok: true, now, pr: out });
+    }
+
+    // ---- 最低バージョン（これより古い画面は、ウデマエ・ランキング・イベントの送信ができない）
+    if (P === "/cfg" && request.method === "GET") {
+      const m = [...this.sql.exec("SELECT v FROM cfg WHERE k='minmsg'")][0];
+      return json({ ok: true, minver: this.getMin(now), msg: m ? m.v : "" });
+    }
+
+    // ---- 週末イベント
+    if (P === "/wev" && request.method === "GET") {
+      const w = wevInfo(now), iid = url.searchParams.get("iid") || "";
+      const goal = Number(this.env.WEV_GOAL) > 0 ? Number(this.env.WEV_GOAL) : 300, coins = Number(this.env.WEV_COINS) > 0 ? Number(this.env.WEV_COINS) : 500, min = Number(this.env.WEV_MIN) > 0 ? Number(this.env.WEV_MIN) : 3;
+      const tot = [...this.sql.exec("SELECT COALESCE(SUM(n),0) s, COUNT(*) p FROM wev WHERE wk=?", w.wk)][0];
+      const me = RE_IID.test(iid) ? [...this.sql.exec("SELECT n,c FROM wev WHERE wk=? AND iid=?", w.wk, iid)][0] : null;
+      return json({ ok: true, now, on: w.on, wk: w.wk, start: w.start, end: w.end, next: w.next, goal, coins, min, total: tot.s, players: tot.p, mine: me ? me.n : 0, claimed: !!(me && me.c) });
+    }
+    if (P === "/wev/add" && request.method === "POST") {
+      const b = body, w = wevInfo(now);
+      if (!RE_IID.test(String(b.iid || ""))) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "wev", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
+      if (!this.verOk(b, now)) return json({ ok: false, err: "update", minver: this.getMin(now) }, 426);
+      if (!w.on) return json({ ok: false, err: "off" }, 409);
+      const tv = this.tkCheck(b, 4, now, true);
+      if (tv && tv.err) return json({ ok: false, err: tv.err }, tv.st);
+      this.sql.exec("INSERT INTO wev(wk,iid,n,c) VALUES(?,?,1,0) ON CONFLICT(wk,iid) DO UPDATE SET n=n+1", w.wk, b.iid);
+      const me = [...this.sql.exec("SELECT n FROM wev WHERE wk=? AND iid=?", w.wk, b.iid)][0];
+      const tot = [...this.sql.exec("SELECT COALESCE(SUM(n),0) s FROM wev WHERE wk=?", w.wk)][0].s;
+      return json({ ok: true, mine: me.n, total: tot });
+    }
+    if (P === "/wev/claim" && request.method === "POST") {
+      const b = body, w = wevInfo(now);
+      if (!RE_IID.test(String(b.iid || ""))) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "wevc", 10, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const goal = Number(this.env.WEV_GOAL) > 0 ? Number(this.env.WEV_GOAL) : 300, coins = Number(this.env.WEV_COINS) > 0 ? Number(this.env.WEV_COINS) : 500, min = Number(this.env.WEV_MIN) > 0 ? Number(this.env.WEV_MIN) : 3;
+      const tot = [...this.sql.exec("SELECT COALESCE(SUM(n),0) s FROM wev WHERE wk=?", w.wk)][0].s;
+      const me = [...this.sql.exec("SELECT n,c FROM wev WHERE wk=? AND iid=?", w.wk, b.iid)][0];
+      if (tot < goal) return json({ ok: false, err: "not reached" }, 409);
+      if (!me || me.n < min) return json({ ok: false, err: "few matches" }, 409);
+      if (me.c) return json({ ok: false, err: "claimed" }, 409);
+      this.sql.exec("UPDATE wev SET c=1 WHERE wk=? AND iid=?", w.wk, b.iid);
+      return json({ ok: true, coins });
+    }
+
+    // ---- 大会
+    if (P === "/tour" && request.method === "GET") {
+      const iid = url.searchParams.get("iid") || "";
+      const t = [...this.sql.exec("SELECT id,name,t0,size,st,j FROM tour WHERE st IN ('open','run') OR (st='done' AND c>?) ORDER BY id DESC LIMIT 1", now - 3 * DAY)][0];
+      if (!t) return json({ ok: true, tour: null, now });
+      const pl = [...this.sql.exec("SELECT iid,nm FROM tourp WHERE tid=? ORDER BY rowid", t.id)];
+      let rounds = null; try { rounds = t.j ? tPub(JSON.parse(t.j)) : null; } catch (e) { rounds = null; }
+      return json({ ok: true, now, tour: { id: t.id, name: t.name, t0: t.t0, size: t.size, st: t.st, players: pl.map((p) => p.nm), joined: RE_IID.test(iid) && pl.some((p) => p.iid === iid), rounds } });
+    }
+    if ((P === "/tour/join" || P === "/tour/leave") && request.method === "POST") {
+      const b = body;
+      if (!RE_IID.test(String(b.iid || "")) || !okInt(b.id, 1, 1e9)) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "tour", 12, 60000)) return json({ ok: false, err: "rate" }, 429);
+      const t = [...this.sql.exec("SELECT id,size,st FROM tour WHERE id=?", b.id)][0];
+      if (!t || t.st !== "open") return json({ ok: false, err: "closed" }, 409);
+      if (P === "/tour/leave") { this.sql.exec("DELETE FROM tourp WHERE tid=? AND iid=?", b.id, b.iid); return json({ ok: true }); }
+      const n = [...this.sql.exec("SELECT COUNT(*) c FROM tourp WHERE tid=?", b.id)][0].c;
+      if (n >= t.size && ![...this.sql.exec("SELECT 1 FROM tourp WHERE tid=? AND iid=?", b.id, b.iid)].length) return json({ ok: false, err: "full" }, 409);
+      let nm = Array.from(cleanChat(String(b.nm || ""))).slice(0, 8).join("");
+      if (!nm || chatBad(nm)) nm = "プレイヤー";
+      this.sql.exec("INSERT INTO tourp(tid,iid,nm) VALUES(?,?,?) ON CONFLICT(tid,iid) DO UPDATE SET nm=excluded.nm", b.id, b.iid, nm);
+      return json({ ok: true });
     }
 
     // ---- ひろばの待ち合わせ（「対戦したい人」の札。90秒で消える。鍵(pk)は、クイックマッチの友達部屋と同じ形）
@@ -670,6 +812,7 @@ export class Stats {
     if (P === "/mt/start" && request.method === "POST") {
       if (!RE_IID.test(String(body.iid || ""))) return json({ ok: false, err: "bad iid" }, 400);
       if (!this.limit(ip, "mt", 20, 60000)) return json({ ok: false, err: "rate" }, 429);
+      if (!this.verOk(body, now)) return json({ ok: false, err: "update", minver: this.getMin(now) }, 426);
       const last = [...this.sql.exec("SELECT MAX(t) t FROM mtk WHERE iid=?", body.iid)][0];
       if (last && last.t && now - last.t < MT_NEW_GAP) return json({ ok: false, err: "too fast" }, 429);
       const tk = crypto.randomUUID();
@@ -682,6 +825,7 @@ export class Stats {
       const b = body;
       if (!RE_IID.test(String(b.iid || "")) || !okInt(b.rule, 2, 9) || !okInt(b.w, 0, 1) || !okInt(b.d, 0, 3)) return json({ ok: false, err: "bad value" }, 400);
       if (!this.limit(ip, "ud", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
+      if (!this.verOk(b, now)) return json({ ok: false, err: "update", minver: this.getMin(now) }, 426);
       const tv = this.tkCheck(b, 2, now, true);                                  // ウデマエは、試合のしるしが必ず要る
       if (tv && tv.err) return json({ ok: false, err: tv.err }, tv.st);
       const day = new Date(now).toISOString().slice(0, 10);
@@ -951,6 +1095,54 @@ export class Stats {
         const wk = url.searchParams.get("week") === "prev" ? weekId(now - 7 * DAY) : weekId(now);
         const rows = [...this.sql.exec("SELECT iid,name,m,w,k,p,(iid IN (SELECT iid FROM hidden)) h FROM rk WHERE wk=? ORDER BY m DESC LIMIT 60", wk)];
         return json({ ok: true, week: wk, rows });
+      }
+      if (P === "/admin/ccu" && request.method === "GET") {
+        const d = Math.max(1, Math.min(14, Number(url.searchParams.get("d")) || 1));
+        const rows = [...this.sql.exec("SELECT t,n,m,pl FROM ccu WHERE t>=? ORDER BY t", now - d * DAY)];
+        const cur = this.pres ? [...this.pres.values()].filter((v) => now - v.t < 420000).length : 0;
+        return json({ ok: true, now, d, rows, cur });
+      }
+      if (P === "/admin/cfg-set" && request.method === "POST") {
+        const mv = String(body.minver || ""), msg = Array.from(String(body.msg || "").replace(/[\u0000-\u001f\u007f<>]/g, " ").trim()).slice(0, 80).join("");
+        if (mv && vnum(mv) == null) return json({ ok: false, err: "bad version" }, 400);
+        this.sql.exec("INSERT INTO cfg(k,v) VALUES('minver',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", mv);
+        this.sql.exec("INSERT INTO cfg(k,v) VALUES('minmsg',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", msg);
+        this.mvc = null;
+        return json({ ok: true });
+      }
+      if (P === "/admin/tour-list" && request.method === "GET") {
+        const rows = [...this.sql.exec("SELECT id,name,t0,size,st,c,(SELECT COUNT(*) FROM tourp WHERE tid=tour.id) n FROM tour ORDER BY id DESC LIMIT 20")];
+        return json({ ok: true, rows });
+      }
+      if (P === "/admin/tour-new" && request.method === "POST") {
+        const name = Array.from(String(body.name || "").replace(/[\u0000-\u001f\u007f<>]/g, " ").trim()).slice(0, 30).join("");
+        if (!name || ![4, 8, 16].includes(body.size) || !Number.isFinite(Number(body.t0))) return json({ ok: false, err: "bad value" }, 400);
+        this.sql.exec("INSERT INTO tour(name,t0,size,st,j,c) VALUES(?,?,?,'open',NULL,?)", name, Math.floor(Number(body.t0)), body.size, now);
+        return json({ ok: true });
+      }
+      if (P === "/admin/tour-start" && request.method === "POST") {
+        const t = [...this.sql.exec("SELECT id,size,st FROM tour WHERE id=?", body.id)][0];
+        if (!t || t.st !== "open") return json({ ok: false, err: "not open" }, 409);
+        const pl = [...this.sql.exec("SELECT iid,nm FROM tourp WHERE tid=?", t.id)];
+        if (pl.length < 2) return json({ ok: false, err: "need 2+" }, 409);
+        for (let i = pl.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pl[i], pl[j]] = [pl[j], pl[i]]; }
+        const R = tBuild(pl.map((p) => ({ iid: p.iid, nm: p.nm })), t.size);
+        this.sql.exec("UPDATE tour SET st='run', j=? WHERE id=?", JSON.stringify(R), t.id);
+        return json({ ok: true });
+      }
+      if (P === "/admin/tour-win" && request.method === "POST") {
+        const t = [...this.sql.exec("SELECT id,st,j FROM tour WHERE id=?", body.id)][0];
+        if (!t || t.st !== "run") return json({ ok: false, err: "not running" }, 409);
+        const R = JSON.parse(t.j), m = R[body.r] && R[body.r][body.i];
+        if (!m || !m.a || !m.b || (m.w !== null && m.w !== undefined) || ![0, 1].includes(body.side)) return json({ ok: false, err: "bad match" }, 409);
+        m.w = body.side; tResolve(R);
+        const fin = R[R.length - 1][0], done = fin.w !== null && fin.w !== undefined;
+        this.sql.exec("UPDATE tour SET j=?, st=?, c=? WHERE id=?", JSON.stringify(R), done ? "done" : "run", done ? now : (t.c || now), t.id);
+        return json({ ok: true, done });
+      }
+      if (P === "/admin/tour-del" && request.method === "POST") {
+        this.sql.exec("DELETE FROM tourp WHERE tid=?", body.id); this.sql.exec("DELETE FROM tour WHERE id=?", body.id);
+        return json({ ok: true });
       }
       if (P === "/admin/live" && request.method === "GET") {
         const lf = [...this.sql.exec("SELECT COUNT(*) c FROM lfm WHERE t>?", now - LFM_LIFE)][0].c;
