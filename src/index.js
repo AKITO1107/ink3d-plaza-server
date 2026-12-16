@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 18;
+const VER = 19;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -62,7 +62,7 @@ function mvPct(h, lo, hi, q) {                                                //
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS_PRE });
     // このサーバーの役割：
@@ -97,11 +97,25 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role, serves: role === "plaza" ? ["plaza", "live", "clock", "shop"] : role === "data" ? ["data", "live", "clock", "shop"] : ["plaza", "live", "data", "clock", "shop"] });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour|rec)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
+      // ---- 操作パネルの記録（/rec）は、全員のゲームが読む。サーバーの手前（エッジ）に20秒ためて、Durable Object を呼ぶ回数をへらす
+      const edge = typeof caches !== "undefined" && caches.default ? caches.default : null, ek = new Request("https://rec.cache.invalid/v1");
+      if (edge && url.pathname === "/rec" && request.method === "GET") {
+        const hit = await edge.match(ek);
+        if (hit) return hit;
+        const r0 = await stub.fetch(new Request(request.url, { method: "GET", headers: h }));
+        if (!r0.ok) return r0;
+        const c = new Response(r0.body, r0);
+        c.headers.set("Cache-Control", "public, max-age=20");
+        const put = edge.put(ek, c.clone()).catch(() => {});
+        if (ctx && ctx.waitUntil) ctx.waitUntil(put);
+        return c;
+      }
       const r = await stub.fetch(new Request(request.url, { method: request.method, headers: h, body: ["GET", "HEAD"].includes(request.method) ? undefined : await request.text() }));
+      if (edge && r.ok && request.method === "POST" && /^\/admin\/rec-/.test(url.pathname)) { const d = edge.delete(ek).catch(() => {}); if (ctx && ctx.waitUntil) ctx.waitUntil(d); }
       return r;
     }
 
@@ -393,6 +407,7 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS ccu(t INT PRIMARY KEY,n INT,m INT,pl INT)",
       "CREATE TABLE IF NOT EXISTS wev(wk TEXT,iid TEXT,n INT,c INT,PRIMARY KEY(wk,iid))",
       "CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY,v TEXT)",
+      "CREATE TABLE IF NOT EXISTS rec(k TEXT PRIMARY KEY,v TEXT,ver INT,t INT)",
       "CREATE TABLE IF NOT EXISTS tour(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,t0 INT,size INT,st TEXT,j TEXT,c INT)",
       "CREATE TABLE IF NOT EXISTS tourp(tid INT,iid TEXT,nm TEXT,PRIMARY KEY(tid,iid))",
       "CREATE TABLE IF NOT EXISTS board(id INTEGER PRIMARY KEY AUTOINCREMENT,t INT,kind TEXT,a INT,b TEXT)",
@@ -687,6 +702,14 @@ export class Stats {
       const out = {};
       if (this.pres && want.size) for (const v of this.pres.values()) if (v.code && want.has(v.code) && now - v.t < 300000) out[v.code] = { st: v.st, age: Math.round((now - v.t) / 1000) };
       return json({ ok: true, now, pr: out });
+    }
+
+    // ---- 操作パネルの記録（メンテナンス・お知らせ・ブロック・予約など）。JSONbinの代わりに、ここに置く。読むのは全員、書くのは運営だけ
+    if (P === "/rec" && request.method === "GET") {
+      const r = [...this.sql.exec("SELECT v,ver,t FROM rec WHERE k='main'")][0];
+      if (!r) return json({ ok: true, empty: true });
+      let rec = null; try { rec = JSON.parse(r.v); } catch (e) { rec = null; }
+      return json({ ok: true, empty: !rec, ver: r.ver, t: r.t, rec });
     }
 
     // ---- 最低バージョン（これより古い画面は、ウデマエ・ランキング・イベントの送信ができない）
@@ -1095,6 +1118,34 @@ export class Stats {
         const wk = url.searchParams.get("week") === "prev" ? weekId(now - 7 * DAY) : weekId(now);
         const rows = [...this.sql.exec("SELECT iid,name,m,w,k,p,(iid IN (SELECT iid FROM hidden)) h FROM rk WHERE wk=? ORDER BY m DESC LIMIT 60", wk)];
         return json({ ok: true, week: wk, rows });
+      }
+      if (P === "/admin/rec-get" && request.method === "GET") {
+        const r = [...this.sql.exec("SELECT v,ver,t FROM rec WHERE k='main'")][0];
+        if (!r) return json({ ok: true, empty: true });
+        let rec = null; try { rec = JSON.parse(r.v); } catch (e) { rec = null; }
+        return json({ ok: true, empty: !rec, ver: r.ver, t: r.t, rec });
+      }
+      if (P === "/admin/rec-set" && request.method === "POST") {
+        const rec = body && body.rec;
+        if (!rec || typeof rec !== "object" || Array.isArray(rec)) return json({ ok: false, err: "bad rec" }, 400);
+        const txt = JSON.stringify(rec);
+        if (txt.length > 400000) return json({ ok: false, err: "too big" }, 413);
+        const cur = [...this.sql.exec("SELECT ver FROM rec WHERE k='main'")][0], ver = (cur ? cur.ver : 0) + 1;
+        this.sql.exec("INSERT INTO rec(k,v,ver,t) VALUES('main',?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,ver=excluded.ver,t=excluded.t", txt, ver, now);
+        return json({ ok: true, ver });
+      }
+      if (P === "/admin/rec-patch" && request.method === "POST") {        // 予約メンテナンス（cron-job.org）などから、一部だけ書きかえる。null を入れると、その項目を消す
+        const pt = body && body.patch;
+        if (!pt || typeof pt !== "object" || Array.isArray(pt)) return json({ ok: false, err: "bad patch" }, 400);
+        const cur = [...this.sql.exec("SELECT v,ver FROM rec WHERE k='main'")][0];
+        let rec = {}; try { rec = cur ? JSON.parse(cur.v) || {} : {}; } catch (e) { rec = {}; }
+        for (const k of Object.keys(pt)) { if (pt[k] === null) delete rec[k]; else rec[k] = pt[k]; }
+        rec._ts = now;
+        const txt = JSON.stringify(rec);
+        if (txt.length > 400000) return json({ ok: false, err: "too big" }, 413);
+        const ver = (cur ? cur.ver : 0) + 1;
+        this.sql.exec("INSERT INTO rec(k,v,ver,t) VALUES('main',?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,ver=excluded.ver,t=excluded.t", txt, ver, now);
+        return json({ ok: true, ver });
       }
       if (P === "/admin/ccu" && request.method === "GET") {
         const d = Math.max(1, Math.min(14, Number(url.searchParams.get("d")) || 1));
