@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 20;
+const VER = 21;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -754,7 +754,7 @@ export class Stats {
       if (!this.limit(ip, "result", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
       const row = { id: String(b.id), n: tx(b.n, 12), result: b.result, kills: Math.max(0, Math.min(99, Number(b.kills) | 0)), map: tx(b.map, 20), wp: tx(b.wp, 20), t: now };
       this.sql.exec("INSERT INTO results(j,t) VALUES(?,?)", JSON.stringify(row), now);
-      this.sql.exec("DELETE FROM results WHERE id <= (SELECT MAX(id) FROM results) - 500");
+      this.sql.exec("DELETE FROM results WHERE id NOT IN (SELECT id FROM results ORDER BY t DESC LIMIT 500)");
       return json({ ok: true });
     }
     // ---- ボット観戦・バランス分析のデータ（ゲーム→操作パネル）。JSONbinの代わり
@@ -1186,9 +1186,39 @@ export class Stats {
         for (const r of this.sql.exec("SELECT j FROM visit ORDER BY t DESC LIMIT 200")) { try { const x = JSON.parse(r.j), h = this.vhb && this.vhb.get(x.id); if (h) { x.ls = Math.max(x.ls || 0, h.ls); if (h.dx) x.dx = h.dx; if (h.st) x.st = h.st; } rows.push(x); } catch (e) { /* 壊れた行は飛ばす */ } }
         return json({ ok: true, rows });
       }
+      if (P === "/admin/visits-import" && request.method === "POST") {        // 古い名簿（kvs）を、サーバーに移す。すでにある行は、新しいほうだけ残す
+        const rows = Array.isArray(body.rows) ? body.rows.slice(0, 400) : [];
+        const tx = (v, n) => Array.from(String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f<>]/g, " ")).slice(0, n).join("");
+        let n = 0;
+        for (const x of rows) {
+          if (!x || !/^[A-Za-z0-9_-]{4,40}$/.test(String(x.id || ""))) continue;
+          const dx = x.dx && typeof x.dx === "object" ? { os: tx(x.dx.os, 24), br: tx(x.dx.br, 24), sc: tx(x.dx.sc, 14), dp: Number(x.dx.dp) || 1, lg: tx(x.dx.lg, 8), tz: tx(x.dx.tz, 32) } : undefined;
+          const t = Math.min(now, Math.max(0, Number(x.t) || 0)), row = { id: String(x.id), f: Math.max(0, Number(x.f) || t), t, ls: Math.max(0, Number(x.ls) || t), c: Math.max(1, Math.min(99999, Number(x.c) | 0 || 1)), d: tx(x.d, 12), n: tx(x.n, 12), loc: tx(x.loc, 60), label: tx(x.label, 160), precise: !!x.precise };
+          if (dx) row.dx = dx;
+          this.sql.exec("INSERT INTO visit(id,j,t) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET j=excluded.j,t=excluded.t WHERE excluded.t>visit.t", row.id, JSON.stringify(row), t);
+          n++;
+        }
+        this.sql.exec("DELETE FROM visit WHERE id NOT IN (SELECT id FROM visit ORDER BY t DESC LIMIT 400)");
+        return json({ ok: true, n });
+      }
+      if (P === "/admin/results-import" && request.method === "POST") {      // 古い戦績（kvs）を移す。サーバーにある一番古い記録より前のものだけ入れる（2回押しても、重ならない）
+        const rows = Array.isArray(body.rows) ? body.rows.slice(-500) : [];
+        const tx = (v, n) => Array.from(String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f<>]/g, " ")).slice(0, n).join("");
+        const mn = [...this.sql.exec("SELECT MIN(t) m FROM results")][0].m;
+        let n = 0;
+        for (const x of rows.sort((a, b) => (Number(a && a.t) || 0) - (Number(b && b.t) || 0))) {
+          if (!x || !["win", "lose", "draw"].includes(x.result) || !/^[A-Za-z0-9_-]{4,40}$/.test(String(x.id || ""))) continue;
+          const t = Math.min(now, Number(x.t) || 0);
+          if (mn != null && t >= mn) continue;
+          this.sql.exec("INSERT INTO results(j,t) VALUES(?,?)", JSON.stringify({ id: String(x.id), n: tx(x.n, 12), result: x.result, kills: Math.max(0, Math.min(99, Number(x.kills) | 0)), map: tx(x.map, 20), wp: tx(x.wp, 20), t }), t);
+          n++;
+        }
+        this.sql.exec("DELETE FROM results WHERE id NOT IN (SELECT id FROM results ORDER BY t DESC LIMIT 500)");
+        return json({ ok: true, n });
+      }
       if (P === "/admin/visits-clear" && request.method === "POST") { this.sql.exec("DELETE FROM visit"); if (this.vhb) this.vhb.clear(); return json({ ok: true }); }
       if (P === "/admin/results" && request.method === "GET") {
-        const rows = []; for (const r of this.sql.exec("SELECT j FROM results ORDER BY id DESC LIMIT 500")) { try { rows.push(JSON.parse(r.j)); } catch (e) { /* 飛ばす */ } }
+        const rows = []; for (const r of this.sql.exec("SELECT j FROM results ORDER BY t DESC LIMIT 500")) { try { rows.push(JSON.parse(r.j)); } catch (e) { /* 飛ばす */ } }
         return json({ ok: true, rows: rows.reverse() });
       }
       if (P === "/admin/panel-access" && request.method === "POST") {
