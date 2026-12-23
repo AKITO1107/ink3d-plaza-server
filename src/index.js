@@ -3,7 +3,7 @@
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
 
-const VER = 21;
+const VER = 22;
 const MAX_ROOM = 30;          // 1部屋の最大人数
 const MIN_GAP = 80;           // 1人の位置を受けつける最短間隔(ms)
 const SNAP_GAP = 200;         // 全員への配信の最短間隔(ms)
@@ -97,12 +97,12 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role, serves: role === "plaza" ? ["plaza", "live", "clock", "shop"] : role === "data" ? ["data", "live", "clock", "shop"] : ["plaza", "live", "data", "clock", "shop"] });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour|rec|announce|visit|result|bal)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour|rec|announce|visit|result|bal|flags|gf|gift|code|live)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
       // ---- 全員のゲームが読むもの（/rec＝運営の記録、/announce＝お知らせ）は、サーバーの手前（エッジ）に少しためて、Durable Object を呼ぶ回数をへらす
-      const edge = typeof caches !== "undefined" && caches.default ? caches.default : null, CP = { "/rec": 20, "/announce": 15 };
+      const edge = typeof caches !== "undefined" && caches.default ? caches.default : null, CP = { "/rec": 20, "/announce": 15, "/flags": 20, "/gf": 5, "/live": 20 };
       if (edge && request.method === "GET" && CP[url.pathname]) {
         const ek = new Request("https://cache.invalid" + url.pathname);
         const hit = await edge.match(ek);
@@ -117,7 +117,7 @@ export default {
       }
       const r = await stub.fetch(new Request(request.url, { method: request.method, headers: h, body: ["GET", "HEAD"].includes(request.method) ? undefined : await request.text() }));
       if (edge && r.ok && request.method === "POST") {
-        const dk = /^\/admin\/rec-/.test(url.pathname) ? "/rec" : /^\/admin\/announce-/.test(url.pathname) ? "/announce" : "";
+        const dk = /^\/admin\/rec-/.test(url.pathname) ? "/rec" : /^\/admin\/announce-/.test(url.pathname) ? "/announce" : /^\/admin\/flags-/.test(url.pathname) ? "/flags" : /^\/admin\/gf-/.test(url.pathname) ? "/gf" : "";
         if (dk) { const d = edge.delete(new Request("https://cache.invalid" + dk)).catch(() => {}); if (ctx && ctx.waitUntil) ctx.waitUntil(d); }
       }
       return r;
@@ -413,6 +413,11 @@ export class Stats {
       "CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY,v TEXT)",
       "CREATE TABLE IF NOT EXISTS rec(k TEXT PRIMARY KEY,v TEXT,ver INT,t INT)",
       "CREATE TABLE IF NOT EXISTS visit(id TEXT PRIMARY KEY,j TEXT,t INT)",
+      "CREATE TABLE IF NOT EXISTS gfday(day TEXT,iid TEXT,n INT,PRIMARY KEY(day,iid))",
+      "CREATE TABLE IF NOT EXISTS gcode(code TEXT PRIMARY KEY,iid TEXT)",
+      "CREATE TABLE IF NOT EXISTS gift(id INTEGER PRIMARY KEY AUTOINCREMENT,to_c TEXT,from_c TEXT,from_n TEXT,coins INT,t INT,claimed INT)",
+      "CREATE TABLE IF NOT EXISTS codes(code TEXT PRIMARY KEY,coins INT,shards INT,maxu INT,used INT,t0 INT,t1 INT,note TEXT)",
+      "CREATE TABLE IF NOT EXISTS redeem(code TEXT,iid TEXT,t INT,PRIMARY KEY(code,iid))",
       "CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY AUTOINCREMENT,j TEXT,t INT)",
       "CREATE TABLE IF NOT EXISTS pacc(id TEXT PRIMARY KEY,j TEXT,t INT)",
       "CREATE TABLE IF NOT EXISTS tour(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,t0 INT,size INT,st TEXT,j TEXT,c INT)",
@@ -437,6 +442,8 @@ export class Stats {
     this.sql.exec("DELETE FROM fest_final WHERE wk < ?", weekId(now - 20 * 7 * DAY));
     this.sql.exec("DELETE FROM day_cnt WHERE day < ?", new Date(now - 60 * DAY).toISOString().slice(0, 10));
     this.sql.exec("DELETE FROM ud WHERE t < ?", now - 180 * DAY);                                // ウデマエは、180日あそばないと消えます
+    this.sql.exec("DELETE FROM gfday WHERE day < ?", new Date(now - 3 * DAY).toISOString().slice(0, 10));
+    this.sql.exec("DELETE FROM gift WHERE t < ?", now - 30 * DAY);
     this.sql.exec("DELETE FROM visit WHERE t < ?", now - 90 * DAY);
     this.sql.exec("DELETE FROM pacc WHERE t < ?", now - 90 * DAY);
     this.sql.exec("DELETE FROM results WHERE t < ?", now - 90 * DAY);
@@ -720,6 +727,97 @@ export class Stats {
       if (!r) return json({ ok: true, empty: true });
       let rec = null; try { rec = JSON.parse(r.v); } catch (e) { rec = null; }
       return json({ ok: true, empty: !rec, ver: r.ver, t: r.t, rec });
+    }
+
+    // ---- 機能のオン・オフ（段階公開）。読むのは全員、書くのは運営だけ
+    if (P === "/flags" && request.method === "GET") {
+      const r = [...this.sql.exec("SELECT v FROM cfg WHERE k='flags'")][0]; let f = {}; try { f = r ? JSON.parse(r.v) || {} : {}; } catch (e) { f = {}; }
+      return json({ ok: true, flags: f, t: now });
+    }
+    // ---- いま遊んでいる人数と、人気のブキ・ステージ
+    if (P === "/live" && request.method === "GET") {
+      let n1 = 0, n2 = 0;
+      if (this.vhb) for (const v of this.vhb.values()) if (now - v.ls < 90000) n1++;
+      if (this.pres) for (const v of this.pres.values()) if (now - v.t < 300000) n2++;
+      const wp = [...this.sql.exec("SELECT wp i,SUM(n) n FROM agg_wp GROUP BY wp ORDER BY SUM(n) DESC LIMIT 3")];
+      const mp = [...this.sql.exec("SELECT map i,SUM(n) n FROM agg_map GROUP BY map ORDER BY SUM(n) DESC LIMIT 3")];
+      return json({ ok: true, now, n: Math.max(n1, n2), wp, map: mp });
+    }
+    // ---- ひろばの落書きの壁（32×24のドット絵。1マスずつ色をぬる）
+    const GF_W = 32, GF_H = 24, GF_N = GF_W * GF_H, gfGet = () => { const r = [...this.sql.exec("SELECT v FROM cfg WHERE k='gf'")][0]; return r && r.v && r.v.length === GF_N ? r.v : "0".repeat(GF_N); };
+    if (P === "/gf" && request.method === "GET") {
+      const t = [...this.sql.exec("SELECT v FROM cfg WHERE k='gf_t'")][0];
+      return json({ ok: true, w: GF_W, h: GF_H, d: gfGet(), t: t ? Number(t.v) : 0 });
+    }
+    if (P === "/gf/set" && request.method === "POST") {
+      const b = body;
+      if (!RE_IID.test(String(b.iid || "")) || !okInt(b.x, 0, GF_W - 1) || !okInt(b.y, 0, GF_H - 1) || !okInt(b.c, 0, 15)) return json({ ok: false, err: "bad value" }, 400);
+      const fl = [...this.sql.exec("SELECT v FROM cfg WHERE k='flags'")][0]; let ff = {}; try { ff = fl ? JSON.parse(fl.v) || {} : {}; } catch (e) { ff = {}; }
+      if (ff.graffiti && ff.graffiti.on === false) return json({ ok: false, err: "off" }, 403);
+      if ([...this.sql.exec("SELECT 1 FROM hidden WHERE iid=?", b.iid)].length) return json({ ok: false, err: "blocked" }, 403);
+      if (!this.limit(ip, "gf", 40, 60000)) return json({ ok: false, err: "rate" }, 429);
+      this.gfr = this.gfr || new Map();
+      if (now - (this.gfr.get(b.iid) || 0) < 1200) return json({ ok: false, err: "too fast" }, 429);
+      const day = new Date(now).toISOString().slice(0, 10), dn = [...this.sql.exec("SELECT n FROM gfday WHERE day=? AND iid=?", day, b.iid)][0];
+      if (dn && dn.n >= 400) return json({ ok: false, err: "daily limit" }, 429);
+      this.gfr.set(b.iid, now); if (this.gfr.size > 3000) this.gfr.clear();
+      const d = gfGet(), i = b.y * GF_W + b.x, nd = d.slice(0, i) + "0123456789abcdef"[b.c] + d.slice(i + 1);
+      this.sql.exec("INSERT INTO cfg(k,v) VALUES('gf',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", nd);
+      this.sql.exec("INSERT INTO cfg(k,v) VALUES('gf_t',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(now));
+      this.sql.exec("INSERT INTO gfday(day,iid,n) VALUES(?,?,1) ON CONFLICT(day,iid) DO UPDATE SET n=n+1", day, b.iid);
+      return json({ ok: true });
+    }
+    // ---- ギフト（フレンドコードあてに、コインを贈る。1日の上限つき。コードは、はじめて使った端末にむすびつく）
+    const RE_FC = /^[A-Z0-9]{8}$/, bindCode = (code, iid) => { const r = [...this.sql.exec("SELECT iid FROM gcode WHERE code=?", code)][0]; if (!r) { this.sql.exec("INSERT INTO gcode(code,iid) VALUES(?,?)", code, iid); return true; } return r.iid === iid; };
+    if (P === "/gift/send" && request.method === "POST") {
+      const b = body;
+      if (!RE_IID.test(String(b.iid || "")) || !RE_FC.test(String(b.frm || "")) || !RE_FC.test(String(b.to || "")) || b.frm === b.to || ![10, 30, 50, 100].includes(b.coins)) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "gift", 10, 60000)) return json({ ok: false, err: "rate" }, 429);
+      if (!bindCode(b.frm, b.iid)) return json({ ok: false, err: "code taken" }, 403);
+      const t0 = Date.parse(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z");
+      const tot = [...this.sql.exec("SELECT COUNT(*) c, COALESCE(SUM(coins),0) s FROM gift WHERE from_c=? AND t>=?", b.frm, t0)][0];
+      if (tot.c >= 5 || tot.s + b.coins > 300) return json({ ok: false, err: "daily limit" }, 429);
+      const same = [...this.sql.exec("SELECT COUNT(*) c FROM gift WHERE from_c=? AND to_c=? AND t>=?", b.frm, b.to, t0)][0].c;
+      if (same >= 2) return json({ ok: false, err: "same person limit" }, 429);
+      const nm = Array.from(cleanChat(String(b.n || ""))).slice(0, 8).join("") || "ともだち";
+      this.sql.exec("INSERT INTO gift(to_c,from_c,from_n,coins,t,claimed) VALUES(?,?,?,?,?,0)", b.to, b.frm, chatBad(nm) ? "ともだち" : nm, b.coins, now);
+      return json({ ok: true, left: { n: 5 - tot.c - 1, coins: 300 - tot.s - b.coins } });
+    }
+    if (P === "/gift/inbox" && request.method === "GET") {
+      const code = url.searchParams.get("code") || "", iid = url.searchParams.get("iid") || "";
+      if (!RE_FC.test(code) || !RE_IID.test(iid)) return json({ ok: false, err: "bad value" }, 400);
+      if (!this.limit(ip, "giftin", 30, 60000)) return json({ ok: false, err: "rate" }, 429);
+      if (!bindCode(code, iid)) return json({ ok: false, err: "code taken" }, 403);
+      const rows = [...this.sql.exec("SELECT id,from_n,coins,t FROM gift WHERE to_c=? AND claimed=0 AND t>? ORDER BY id DESC LIMIT 20", code, now - 14 * DAY)];
+      return json({ ok: true, rows });
+    }
+    if (P === "/gift/claim" && request.method === "POST") {
+      const b = body;
+      if (!RE_FC.test(String(b.code || "")) || !RE_IID.test(String(b.iid || "")) || !okInt(b.id, 1, 1e12)) return json({ ok: false, err: "bad value" }, 400);
+      if (!bindCode(b.code, b.iid)) return json({ ok: false, err: "code taken" }, 403);
+      const g = [...this.sql.exec("SELECT coins FROM gift WHERE id=? AND to_c=? AND claimed=0", b.id, b.code)][0];
+      if (!g) return json({ ok: false, err: "none" }, 409);
+      this.sql.exec("UPDATE gift SET claimed=1 WHERE id=?", b.id);
+      return json({ ok: true, coins: g.coins });
+    }
+    // ---- 合言葉コード（運営がパネルで作る。1人1回、回数・期限つき）
+    if (P === "/code/redeem" && request.method === "POST") {
+      const b = body, code = String(b.code || "").trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
+      if (!RE_IID.test(String(b.iid || "")) || code.length < 4 || code.length > 24) return json({ ok: false, err: "bad code" }, 400);
+      this.cf = this.cf || new Map();
+      const f = this.cf.get(ip) || { n: 0, t: now };
+      if (now - f.t > 600000) { f.n = 0; f.t = now; }
+      if (f.n >= 8) return json({ ok: false, err: "too many tries" }, 429);                          // まちがいが続くと、10分とめる（あて推量をふせぐ）
+      const fail = (e, st) => { f.n++; this.cf.set(ip, f); if (this.cf.size > 2000) this.cf.clear(); return json({ ok: false, err: e }, st || 404); };
+      const c = [...this.sql.exec("SELECT coins,shards,maxu,used,t0,t1,note FROM codes WHERE code=?", code)][0];
+      if (!c) return fail("not found");
+      if (c.t0 && now < c.t0) return fail("not yet");
+      if (c.t1 && now > c.t1) return fail("expired", 410);
+      if (c.maxu && c.used >= c.maxu) return fail("used up", 410);
+      if ([...this.sql.exec("SELECT 1 FROM redeem WHERE code=? AND iid=?", code, b.iid)].length) return json({ ok: false, err: "already" }, 409);
+      this.sql.exec("INSERT INTO redeem(code,iid,t) VALUES(?,?,?)", code, b.iid, now);
+      this.sql.exec("UPDATE codes SET used=used+1 WHERE code=?", code);
+      return json({ ok: true, coins: c.coins, shards: c.shards, note: c.note || "" });
     }
 
     // ---- お知らせ（バナー）。読むのは全員、書くのは運営だけ
@@ -1174,6 +1272,38 @@ export class Stats {
         const wk = url.searchParams.get("week") === "prev" ? weekId(now - 7 * DAY) : weekId(now);
         const rows = [...this.sql.exec("SELECT iid,name,m,w,k,p,(iid IN (SELECT iid FROM hidden)) h FROM rk WHERE wk=? ORDER BY m DESC LIMIT 60", wk)];
         return json({ ok: true, week: wk, rows });
+      }
+      if (P === "/admin/flags-set" && request.method === "POST") {
+        const f = body && body.flags, out = {};
+        if (!f || typeof f !== "object" || Array.isArray(f)) return json({ ok: false, err: "bad flags" }, 400);
+        for (const k of Object.keys(f).slice(0, 40)) { if (!/^[a-z0-9_]{2,24}$/.test(k) || !f[k] || typeof f[k] !== "object") continue; const pc = Math.max(0, Math.min(100, Math.round(Number(f[k].pct)))); out[k] = { on: f[k].on !== false, pct: Number.isFinite(pc) ? pc : 100 }; }
+        this.sql.exec("INSERT INTO cfg(k,v) VALUES('flags',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(out));
+        return json({ ok: true, n: Object.keys(out).length });
+      }
+      if (P === "/admin/gf-clear" && request.method === "POST") {
+        const r = body && body.rect; let d = "0".repeat(24 * 32);
+        if (r && okInt(r.x0, 0, 31) && okInt(r.y0, 0, 23) && okInt(r.x1, 0, 31) && okInt(r.y1, 0, 23)) { const cur = [...this.sql.exec("SELECT v FROM cfg WHERE k='gf'")][0]; d = cur && cur.v && cur.v.length === 768 ? cur.v : d; const a = d.split(""); for (let y = Math.min(r.y0, r.y1); y <= Math.max(r.y0, r.y1); y++) for (let x = Math.min(r.x0, r.x1); x <= Math.max(r.x0, r.x1); x++) a[y * 32 + x] = "0"; d = a.join(""); }
+        this.sql.exec("INSERT INTO cfg(k,v) VALUES('gf',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", d);
+        this.sql.exec("INSERT INTO cfg(k,v) VALUES('gf_t',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(now));
+        return json({ ok: true });
+      }
+      if (P === "/admin/code-list" && request.method === "GET") {
+        return json({ ok: true, now, rows: [...this.sql.exec("SELECT code,coins,shards,maxu,used,t0,t1,note FROM codes ORDER BY t0 DESC LIMIT 100")] });
+      }
+      if (P === "/admin/code-add" && request.method === "POST") {
+        const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; let code = String(body.code || "").trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
+        if (!code) { const u = new Uint8Array(8); crypto.getRandomValues(u); code = Array.from(u, (x) => A[x % A.length]).join(""); }
+        const coins = Math.max(0, Math.min(5000, Number(body.coins) | 0)), shards = Math.max(0, Math.min(20, Number(body.shards) | 0)), maxu = Math.max(0, Math.min(100000, Number(body.max) | 0)), days = Math.max(0, Math.min(365, Number(body.days) | 0));
+        if (code.length < 4 || code.length > 24 || (!coins && !shards)) return json({ ok: false, err: "bad value" }, 400);
+        if ([...this.sql.exec("SELECT 1 FROM codes WHERE code=?", code)].length) return json({ ok: false, err: "exists" }, 409);
+        const note = Array.from(String(body.note || "").replace(/[\u0000-\u001f\u007f<>]/g, " ")).slice(0, 40).join("");
+        this.sql.exec("INSERT INTO codes(code,coins,shards,maxu,used,t0,t1,note) VALUES(?,?,?,?,0,?,?,?)", code, coins, shards, maxu, now, days ? now + days * DAY : 0, note);
+        return json({ ok: true, code });
+      }
+      if (P === "/admin/code-del" && request.method === "POST") {
+        const code = String(body.code || "").toUpperCase().replace(/[^A-Z0-9-]/g, "");
+        this.sql.exec("DELETE FROM codes WHERE code=?", code); this.sql.exec("DELETE FROM redeem WHERE code=?", code);
+        return json({ ok: true });
       }
       if (P === "/admin/announce-set" && request.method === "POST") {
         const t = Array.from(String(body.text == null ? "" : body.text).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f<>]/g, " ")).slice(0, 600).join("");
