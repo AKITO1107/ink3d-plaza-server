@@ -73,6 +73,9 @@ export default {
     // 「ライブ」＝短い時間だけ覚えておけばよいもの（待ち合わせの札・観戦・クイックマッチ）。「時計とショップ」＝何も保存しないもの
     const role = ["plaza", "data"].includes(String(env.ROLE || "all").toLowerCase()) ? String(env.ROLE).toLowerCase() : "all";
     const P0 = url.pathname;
+    // 正確な使用量：Cloudflare の分析API（GraphQL）から、アカウント全体の今日の回数を取る（運営だけ）。
+    // 「変数とシークレット」に CF_API_TOKEN（Account Analytics の Read だけ）と CF_ACCOUNT_ID を入れる
+    if (P0 === "/admin/cf-usage" && request.method === "GET") return cfUsage(request, env);
     const isPlazaPath = P0 === "/ws" || P0 === "/info";
     const isLive = /^\/(mm|lfm|spec|pr)(\/|$)/.test(P0);
     const isLight = P0 === "/rot" || P0 === "/shop/today" || P0 === "/health";
@@ -196,6 +199,34 @@ function piiBad(text) {
   if ((raw.match(/\d/g) || []).length >= 9) return true;                 // 電話番号など
   const n = normTxt(text);
   return PII.some((re) => re.test(n));
+}
+
+let CFU = null;
+async function cfUsage(request, env) {
+  const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+  if (!k || k.length < 8 || g.length !== k.length) return json({ ok: false, err: "forbidden" }, 403);
+  let d = 0; for (let i = 0; i < k.length; i++) d |= k.charCodeAt(i) ^ g.charCodeAt(i);
+  if (d !== 0) return json({ ok: false, err: "forbidden" }, 403);
+  const tok = String(env.CF_API_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
+  if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) return json({ ok: false, err: "CF_API_TOKEN か CF_ACCOUNT_ID が未設定か、形がちがいます" });
+  const now = Date.now();
+  if (CFU && now - CFU.now < 60000) return json(CFU);   // 1分は使い回す
+  const day = new Date(now).toISOString().slice(0, 10);
+  const ask = async (node, dim) => {
+    const query = `{viewer{accounts(filter:{accountTag:"${acc}"}){rows:${node}(limit:100,filter:{datetime_geq:"${day}T00:00:00Z",datetime_leq:"${new Date(now).toISOString()}"}){sum{requests}${dim}}}}}`;
+    const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify({ query }) });
+    const j = await r.json().catch(() => null), a = j && j.data && j.data.viewer && j.data.viewer.accounts;
+    if (!a || !a[0]) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || "HTTP " + r.status);
+    return a[0].rows;
+  };
+  try {
+    const w = await ask("workersInvocationsAdaptive", "dimensions{scriptName}");
+    const scripts = {}; for (const r of w) scripts[r.dimensions.scriptName] = (scripts[r.dimensions.scriptName] || 0) + r.sum.requests;
+    let dobj = null;
+    try { dobj = (await ask("durableObjectsInvocationsAdaptiveGroups", "")).reduce((n, r) => n + r.sum.requests, 0); } catch { dobj = null; }
+    CFU = { ok: true, now, day, total: Object.values(scripts).reduce((n, x) => n + x, 0), scripts, dobj, limit: 100000 };
+    return json(CFU);
+  } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
 }
 
 export class Plaza {
