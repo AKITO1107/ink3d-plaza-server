@@ -1,0 +1,26 @@
+name: watch
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check servers
+        env:
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          URLS="https://ink3d-plaza.mjgj79044-0fd.workers.dev https://ink3d-plaza-2.mjgj79044-0fd.workers.dev"
+          BAD=""
+          for u in $URLS; do
+            if ! curl -fsS --max-time 10 --retry 2 --retry-delay 20 --retry-all-errors "$u/health" > /dev/null; then
+              BAD="$BAD $u"
+            fi
+          done
+          if [ -n "$BAD" ]; then
+            curl -fsS -d "⚠ サーバーが応答していません:$BAD" "https://ntfy.sh/$TOPIC"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            curl -fsS -d "テスト通知：2台とも動いています" "https://ntfy.sh/$TOPIC"
+          fi
