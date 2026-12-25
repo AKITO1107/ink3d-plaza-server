@@ -64,9 +64,15 @@ function mvPct(h, lo, hi, q) {                                                //
 export default {
   // 1分ごと：この記録が残れば、サーバー1は動いている。あわせてサーバー2を確認して書き残す
   async scheduled(ev, env, ctx) {
-    let s2 = 0;
-    try { const r = await fetch("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev/health", { signal: AbortSignal.timeout(10000) }); s2 = r.ok ? 1 : 0; } catch { s2 = 0; }
-    await env.STATS.getByName("main").fetch("https://do.internal/__up?m=" + Math.floor(ev.scheduledTime / 60000) + "&s2=" + s2);
+    const ping = async u => { const t = Date.now(); try { const r = await fetch(u + "/health", { signal: AbortSignal.timeout(10000) }); return r.ok ? Math.max(1, Date.now() - t) : 0; } catch { return 0; } };
+    const [l1, l2] = await Promise.all([ping("https://ink3d-plaza.mjgj79044-0fd.workers.dev"), ping("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev")]);
+    const m = Math.floor(ev.scheduledTime / 60000);
+    await env.STATS.getByName("main").fetch("https://do.internal/__up?m=" + m + "&s2=" + (l2 ? 1 : 0) + "&l1=" + l1 + "&l2=" + l2);
+    if (m % 60 === 55) try {   // 1時間に1回、その日の使用量を残す（世界時間の日付＝無料枠の区切り）
+      const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json();
+      if (u.ok) await env.STATS.getByName("main").fetch("https://do.internal/__up?rd=" + u.day + "&req=" + u.total);
+    } catch {}
+    if (m % 1440 === 1435) await sendReport(env);
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -81,7 +87,12 @@ export default {
     const P0 = url.pathname;
     // 正確な使用量：Cloudflare の分析API（GraphQL）から、アカウント全体の今日の回数を取る（運営だけ）。
     // 「変数とシークレット」に CF_API_TOKEN（Account Analytics の Read だけ）と CF_ACCOUNT_ID を入れる
-    if (P0 === "/uptime" && request.method === "GET") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__up")).json());
+    if (P0 === "/uptime" && request.method === "GET") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__up" + (url.searchParams.get("full") ? "?full=1" : ""))).json());
+    if (P0 === "/admin/report-test" && request.method === "POST") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) return json({ ok: false, err: "forbidden" }, 403);
+      return json(await sendReport(env));
+    }
     if (P0 === "/admin/cf-usage" && request.method === "GET") return cfUsage(request, env);
     const isPlazaPath = P0 === "/ws" || P0 === "/info";
     const isLive = /^\/(mm|lfm|spec|pr)(\/|$)/.test(P0);
@@ -208,6 +219,17 @@ function piiBad(text) {
   return PII.some((re) => re.test(n));
 }
 
+async function sendReport(env) {
+  const tp = String(env.NTFY_TOPIC || "").trim();
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(tp)) return { ok: false, err: "サーバーの NTFY_TOPIC が未設定です" };
+  const d = await (await env.STATS.getByName("main").fetch("https://do.internal/__report")).json();
+  let use = "取得できません";
+  try { const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json(); if (u.ok) use = u.total.toLocaleString() + " / 100,000回"; } catch {}
+  const pc = v => v == null ? "記録なし" : v.toFixed(2) + "%";
+  const msg = "【毎日のレポート】\n稼働率（24時間）\n サーバー1：" + pc(d.u1) + "\n サーバー2：" + pc(d.u2) + "\n今日の使用量：" + use + "\nピーク人数：" + d.peak + "人\n停止：" + d.outages + "回";
+  const r = await fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D" } });
+  return r.ok ? { ok: true } : { ok: false, err: "ntfy HTTP " + r.status };
+}
 let CFU = null;
 async function cfUsage(request, env) {
   const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
@@ -658,17 +680,44 @@ export class Stats {
   async fetch(request) {
     const url = new URL(request.url), now = this.env.FAKE_NOW ? Number(this.env.FAKE_NOW) : Date.now(), ip = request.headers.get("x-ip") || "?", P = url.pathname;   // FAKE_NOW は、動作確認用（ふだんは設定しない）
     // 稼働の記録（サーバー内部からだけ呼べる）。m=0 の行は、記録を始めた分
-    if (url.hostname === "do.internal" && P === "/__up") {
-      this.sql.exec("CREATE TABLE IF NOT EXISTS up_min(m INTEGER PRIMARY KEY, s2 INT)");
-      const m = Number(url.searchParams.get("m")) || 0;
+    if (url.hostname === "do.internal" && (P === "/__up" || P === "/__report")) {
+      const q = (x, ...v) => this.sql.exec(x, ...v).toArray();
+      q("CREATE TABLE IF NOT EXISTS up_min(m INTEGER PRIMARY KEY, s2 INT)");
+      for (const c of ["l1", "l2"]) try { q("ALTER TABLE up_min ADD COLUMN " + c + " INT"); } catch {}
+      q("CREATE TABLE IF NOT EXISTS outage(s INT, a INT, b INT)");
+      // 日ごとのまとめ（日本時間の日付）：n=分の数、ok1/ok2=動いていた分、peak=いちばん多かった人数
+      q("CREATE TABLE IF NOT EXISTS day_up(d TEXT PRIMARY KEY,n INT,ok1 INT,ok2 INT,peak INT)");
+      q("CREATE TABLE IF NOT EXISTS day_req(d TEXT PRIMARY KEY,req INT)");
+      const rd = url.searchParams.get("rd") || "";
+      if (/^\d{4}-\d\d-\d\d$/.test(rd)) q("INSERT OR REPLACE INTO day_req(d,req) VALUES(?,?)", rd, Number(url.searchParams.get("req")) || 0);
+      const jd = mm => new Date(mm * 60000 + 324e5).toISOString().slice(0, 10);
+      const m = Number(url.searchParams.get("m")) || 0, num = k => Number(url.searchParams.get(k)) || 0;
       if (m > 0) {
-        this.sql.exec("INSERT OR IGNORE INTO up_min(m,s2) VALUES(0,?)", m);
-        this.sql.exec("INSERT OR REPLACE INTO up_min(m,s2) VALUES(?,?)", m, Number(url.searchParams.get("s2")) ? 1 : 0);
-        this.sql.exec("DELETE FROM up_min WHERE m>0 AND m<?", m - 180);
+        const last = q("SELECT MAX(m) AS x FROM up_min WHERE m>0")[0].x;
+        if (last && m - last > 2) q("INSERT INTO outage(s,a,b) VALUES(1,?,?)", last + 1, m - 1);
+        const open = q("SELECT a FROM outage WHERE s=2 AND b=0")[0];
+        if (!num("s2") && !open) q("INSERT INTO outage(s,a,b) VALUES(2,?,0)", m);
+        if (num("s2") && open) q("UPDATE outage SET b=? WHERE s=2 AND b=0", m - 1);
+        let peak = 0; try { peak = q("SELECT MAX(n) AS x FROM ccu WHERE t>=?", m * 60000 - 6e5)[0].x || 0; } catch {}
+        if (!last || m > last) {   // 止まっていた分（すき間）も、分の数に入れる
+          const gap = last && m - last > 2 ? Math.min(m - last - 1, 1440) : 0, ok2 = num("s2") ? 1 : 0;
+          q("INSERT INTO day_up(d,n,ok1,ok2,peak) VALUES(?,?,1,?,?) ON CONFLICT(d) DO UPDATE SET n=n+excluded.n,ok1=ok1+1,ok2=ok2+excluded.ok2,peak=MAX(peak,excluded.peak)", jd(m), 1 + gap, ok2, peak);
+          q("DELETE FROM day_up WHERE d<?", jd(m - 31 * 1440));
+          q("DELETE FROM day_req WHERE d<?", jd(m - 31 * 1440));
+        }
+        q("INSERT OR IGNORE INTO up_min(m,s2) VALUES(0,?)", m);
+        q("INSERT OR REPLACE INTO up_min(m,s2,l1,l2) VALUES(?,?,?,?)", m, num("s2") ? 1 : 0, num("l1"), num("l2"));
+        q("DELETE FROM up_min WHERE m>0 AND m<?", m - 1500);
+        q("DELETE FROM outage WHERE a<?", m - 43200);
       }
-      const all = this.sql.exec("SELECT m,s2 FROM up_min ORDER BY m").toArray();
-      const first = all.find(r => r.m === 0);
-      return json({ ok: true, since: first ? first.s2 : null, rows: all.filter(r => r.m > 0).map(r => [r.m, r.s2]) });
+      const first = q("SELECT s2 FROM up_min WHERE m=0")[0], since = first ? first.s2 : null, cur = Math.floor(now / 60000);
+      if (P === "/__report") {
+        const from = Math.max(since || cur, cur - 1440), r = q("SELECT COUNT(*) AS n, SUM(s2) AS ok FROM up_min WHERE m>0 AND m>=?", from)[0];
+        let peak = 0; try { peak = q("SELECT MAX(n) AS x FROM ccu WHERE t>=?", now - 864e5)[0].x || 0; } catch {}
+        return json({ u1: since && cur > from ? Math.min(100, r.n / (cur - from) * 100) : null, u2: r.n ? r.ok / r.n * 100 : null, peak, outages: q("SELECT COUNT(*) AS n FROM outage WHERE a>=?", cur - 1440)[0].n });
+      }
+      const full = url.searchParams.get("full"), rows = q("SELECT m,s2,l1,l2 FROM up_min WHERE m>0 AND m>=? ORDER BY m", cur - (full ? 1440 : 65));
+      return json({ ok: true, since, days: full ? q("SELECT d,n,ok1,ok2,peak FROM day_up ORDER BY d DESC LIMIT 30").map(r => [r.d, r.n, r.ok1, r.ok2, r.peak]) : undefined, req: full ? q("SELECT d,req FROM day_req ORDER BY d DESC LIMIT 7").map(r => [r.d, r.req]) : undefined, rows: rows.map(r => [r.m, r.s2, r.l1, r.l2]), outages: q("SELECT s,a,b FROM outage ORDER BY a DESC LIMIT 30").map(r => [r.s, r.a, r.b]) });
     }
     this.prune(now);
     if (!P.startsWith("/admin/")) this.bump((P.split("/")[1] || "root").slice(0, 12), now);
