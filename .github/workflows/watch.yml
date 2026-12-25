@@ -20,7 +20,8 @@ jobs:
             fi
           done
           if [ -n "$BAD" ]; then
-            curl -fsS -d "⚠ サーバーが応答していません:$BAD" "https://ntfy.sh/$TOPIC"
+            curl -fsS -d "⚠ サーバーが応答していません:$BAD" "https://ntfy.sh/$TOPIC" || true
+            exit 1   # 失敗として残す（監視サイトの稼働率の記録になる）
           elif [ "$EVENT" = "workflow_dispatch" ]; then
             curl -fsS -d "テスト通知：2台とも動いています" "https://ntfy.sh/$TOPIC"
           fi
