@@ -62,6 +62,12 @@ function mvPct(h, lo, hi, q) {                                                //
 }
 
 export default {
+  // 1分ごと：この記録が残れば、サーバー1は動いている。あわせてサーバー2を確認して書き残す
+  async scheduled(ev, env, ctx) {
+    let s2 = 0;
+    try { const r = await fetch("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev/health", { signal: AbortSignal.timeout(10000) }); s2 = r.ok ? 1 : 0; } catch { s2 = 0; }
+    await env.STATS.getByName("main").fetch("https://do.internal/__up?m=" + Math.floor(ev.scheduledTime / 60000) + "&s2=" + s2);
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS_PRE });
@@ -75,6 +81,7 @@ export default {
     const P0 = url.pathname;
     // 正確な使用量：Cloudflare の分析API（GraphQL）から、アカウント全体の今日の回数を取る（運営だけ）。
     // 「変数とシークレット」に CF_API_TOKEN（Account Analytics の Read だけ）と CF_ACCOUNT_ID を入れる
+    if (P0 === "/uptime" && request.method === "GET") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__up")).json());
     if (P0 === "/admin/cf-usage" && request.method === "GET") return cfUsage(request, env);
     const isPlazaPath = P0 === "/ws" || P0 === "/info";
     const isLive = /^\/(mm|lfm|spec|pr)(\/|$)/.test(P0);
@@ -650,6 +657,19 @@ export class Stats {
 
   async fetch(request) {
     const url = new URL(request.url), now = this.env.FAKE_NOW ? Number(this.env.FAKE_NOW) : Date.now(), ip = request.headers.get("x-ip") || "?", P = url.pathname;   // FAKE_NOW は、動作確認用（ふだんは設定しない）
+    // 稼働の記録（サーバー内部からだけ呼べる）。m=0 の行は、記録を始めた分
+    if (url.hostname === "do.internal" && P === "/__up") {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS up_min(m INTEGER PRIMARY KEY, s2 INT)");
+      const m = Number(url.searchParams.get("m")) || 0;
+      if (m > 0) {
+        this.sql.exec("INSERT OR IGNORE INTO up_min(m,s2) VALUES(0,?)", m);
+        this.sql.exec("INSERT OR REPLACE INTO up_min(m,s2) VALUES(?,?)", m, Number(url.searchParams.get("s2")) ? 1 : 0);
+        this.sql.exec("DELETE FROM up_min WHERE m>0 AND m<?", m - 180);
+      }
+      const all = this.sql.exec("SELECT m,s2 FROM up_min ORDER BY m").toArray();
+      const first = all.find(r => r.m === 0);
+      return json({ ok: true, since: first ? first.s2 : null, rows: all.filter(r => r.m > 0).map(r => [r.m, r.s2]) });
+    }
     this.prune(now);
     if (!P.startsWith("/admin/")) this.bump((P.split("/")[1] || "root").slice(0, 12), now);
     let body = null;
