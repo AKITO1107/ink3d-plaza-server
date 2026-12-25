@@ -1,6 +1,8 @@
 name = "ink3d-plaza"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
+# 記録係が、同じアカウントのサーバー2を外からと同じように確認するための設定
+compatibility_flags = ["global_fetch_strictly_public"]
 
 # ひろばの部屋（位置のまとめ配信）
 [[durable_objects.bindings]]
@@ -13,6 +15,10 @@ name = "STATS"
 class_name = "Stats"
 
 # 無料プランでは SQLite 版の Durable Object だけが使えます
+# 1分ごとの稼働の記録
+[triggers]
+crons = ["* * * * *"]
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Plaza"]
