@@ -1,4 +1,4 @@
-// インクバトル3D ひろばサーバー（Cloudflare Workers + Durable Objects)
+// インクバトル3D ひろばサーバー（Cloudflare Workers + Durable Objects）
 // - ひろば1部屋 = Durable Object 1つ（部屋の名前で決まる）
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
@@ -61,7 +61,7 @@ function mvPct(h, lo, hi, q) {                                                //
   return hi;
 }
 
-export default {
+const APP = {
   // 1分ごと：この記録が残れば、サーバー1は動いている。あわせてサーバー2を確認して書き残す
   async scheduled(ev, env, ctx) {
     const ping = async u => { const t = Date.now(); try { const r = await fetch(u + "/health", { signal: AbortSignal.timeout(10000) }); return r.ok ? Math.max(1, Date.now() - t) : 0; } catch { return 0; } };
@@ -72,6 +72,7 @@ export default {
       const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json();
       if (u.ok) await env.STATS.getByName("main").fetch("https://do.internal/__up?rd=" + u.day + "&req=" + u.total);
     } catch {}
+    if (m % 1440 === 1430) await runCheck(env, ctx);   // 日本の朝8:50に健康診断
     if (m % 1440 === 1435) await sendReport(env);
   },
   async fetch(request, env, ctx) {
@@ -90,8 +91,13 @@ export default {
     if (P0 === "/uptime" && request.method === "GET") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__up" + (url.searchParams.get("full") ? "?full=1" : ""))).json());
     if (P0 === "/admin/report-test" && request.method === "POST") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
-      if (!k || k.length < 8 || g !== k) return json({ ok: false, err: "forbidden" }, 403);
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
       return json(await sendReport(env));
+    }
+    if (P0 === "/admin/check" && request.method === "POST") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      return json(await runCheck(env, ctx));
     }
     if (P0 === "/admin/cf-usage" && request.method === "GET") return cfUsage(request, env);
     const isPlazaPath = P0 === "/ws" || P0 === "/info";
@@ -160,6 +166,7 @@ export default {
     return json({ ok: false, err: "not found" }, 404);
   },
 };
+export default APP;
 
 const num = v => typeof v === "number" && Number.isFinite(v);
 const ci = (v, m) => { v = v | 0; return v < 0 || v >= m ? 0 : v; };
@@ -219,6 +226,22 @@ function piiBad(text) {
   return PII.some((re) => re.test(n));
 }
 
+async function badKey(env, g) {   // まちがった ADMIN_KEY を数える（入力が空のときは数えない。IPは残さない）
+  if (g) try { await env.STATS.getByName("main").fetch("https://do.internal/__bad"); } catch {}
+}
+async function runCheck(env, ctx) {
+  const base = "https://ink3d-plaza.mjgj79044-0fd.workers.dev", out = [];
+  for (const [name, path] of [["サーバー1の応答", "/health"], ["メンテ状態", "/rec"], ["ショップ", "/shop/today"], ["ステージの入れかわり", "/rot"], ["ランキング", "/rank"], ["試合の集計", "/stats"], ["みんなの目標", "/goal/state"], ["サーバー2の応答", null]]) {
+    let ok = false, why = "";
+    try {
+      const r = path ? await APP.fetch(new Request(base + path), env, ctx) : await fetch("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev/health", { signal: AbortSignal.timeout(10000) });
+      const j = await r.json(); ok = r.ok && !!j && j.ok !== false; if (!ok) why = (j && j.err) || "HTTP " + r.status;
+    } catch (e) { why = String((e && e.message) || e).slice(0, 60); }
+    out.push([name, ok ? 1 : 0, why]);
+  }
+  await env.STATS.getByName("main").fetch("https://do.internal/__check", { method: "POST", body: JSON.stringify(out) });
+  return { ok: true, t: Date.now(), list: out };
+}
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
   if (!/^[A-Za-z0-9_-]{6,64}$/.test(tp)) return { ok: false, err: "サーバーの NTFY_TOPIC が未設定です" };
@@ -233,9 +256,9 @@ async function sendReport(env) {
 let CFU = null;
 async function cfUsage(request, env) {
   const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
-  if (!k || k.length < 8 || g.length !== k.length) return json({ ok: false, err: "forbidden" }, 403);
+  if (!k || k.length < 8 || g.length !== k.length) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
   let d = 0; for (let i = 0; i < k.length; i++) d |= k.charCodeAt(i) ^ g.charCodeAt(i);
-  if (d !== 0) return json({ ok: false, err: "forbidden" }, 403);
+  if (d !== 0) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
   const tok = String(env.CF_API_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
   if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) return json({ ok: false, err: "CF_API_TOKEN か CF_ACCOUNT_ID が未設定か、形がちがいます" });
   const now = Date.now();
@@ -600,9 +623,13 @@ export class Stats {
   admin(request) {
     const k = this.env.ADMIN_KEY;
     const g = request.headers.get("x-admin-key") || "";
-    if (!k || k.length < 8 || g.length !== k.length) return false;
+    if (!k || k.length < 8 || g.length !== k.length) { if (g) this.bad(Date.now()); return false; }
     let d = 0; for (let i = 0; i < k.length; i++) d |= k.charCodeAt(i) ^ g.charCodeAt(i);
-    return d === 0;
+    return d === 0 ? true : (g && this.bad(Date.now()), false);
+  }
+  bad(now) {   // 10分間に5回まちがえたら知らせる（知らせるのは10分に1回）
+    this.badList = (this.badList || []).filter(t => now - t < 600000).concat(now);
+    if (this.badList.length >= 5 && now - (this.badAt || 0) > 600000) { this.badAt = now; this.alert("login", "⚠ ADMIN_KEY のまちがいが10分間に" + this.badList.length + "回ありました", now); }
   }
   // ---- ⑨ みんなの週替わり目標：全員のキル数（または試合数）を足して、目標を超えたら、みんなにごほうび
   goalCfg() {
@@ -680,6 +707,15 @@ export class Stats {
   async fetch(request) {
     const url = new URL(request.url), now = this.env.FAKE_NOW ? Number(this.env.FAKE_NOW) : Date.now(), ip = request.headers.get("x-ip") || "?", P = url.pathname;   // FAKE_NOW は、動作確認用（ふだんは設定しない）
     // 稼働の記録（サーバー内部からだけ呼べる）。m=0 の行は、記録を始めた分
+    if (url.hostname === "do.internal" && P === "/__bad") { this.bad(now); return json({ ok: true }); }
+    if (url.hostname === "do.internal" && P === "/__check") {
+      let list = []; try { list = JSON.parse(await request.text()); } catch {}
+      this.sql.exec("CREATE TABLE IF NOT EXISTS checks(id INT PRIMARY KEY,t INT,j TEXT)");
+      this.sql.exec("INSERT OR REPLACE INTO checks(id,t,j) VALUES(1,?,?)", now, JSON.stringify(list));
+      const ng = list.filter(x => !x[1]).map(x => x[0]);
+      if (ng.length) this.alert("check", "⚠ 健康診断で失敗：" + ng.join("、"), now);
+      return json({ ok: true });
+    }
     if (url.hostname === "do.internal" && (P === "/__up" || P === "/__report")) {
       const q = (x, ...v) => this.sql.exec(x, ...v).toArray();
       q("CREATE TABLE IF NOT EXISTS up_min(m INTEGER PRIMARY KEY, s2 INT)");
@@ -717,9 +753,15 @@ export class Stats {
         return json({ u1: since && cur > from ? Math.min(100, r.n / (cur - from) * 100) : null, u2: r.n ? r.ok / r.n * 100 : null, peak, outages: q("SELECT COUNT(*) AS n FROM outage WHERE a>=?", cur - 1440)[0].n });
       }
       const full = url.searchParams.get("full"), rows = q("SELECT m,s2,l1,l2 FROM up_min WHERE m>0 AND m>=? ORDER BY m", cur - (full ? 1440 : 65));
-      return json({ ok: true, since, days: full ? q("SELECT d,n,ok1,ok2,peak FROM day_up ORDER BY d DESC LIMIT 30").map(r => [r.d, r.n, r.ok1, r.ok2, r.peak]) : undefined, req: full ? q("SELECT d,req FROM day_req ORDER BY d DESC LIMIT 7").map(r => [r.d, r.req]) : undefined, rows: rows.map(r => [r.m, r.s2, r.l1, r.l2]), outages: q("SELECT s,a,b FROM outage ORDER BY a DESC LIMIT 30").map(r => [r.s, r.a, r.b]) });
+      let check; if (full) try { const c = q("SELECT t,j FROM checks WHERE id=1")[0]; if (c) check = { t: c.t, list: JSON.parse(c.j) }; } catch {}
+      return json({ ok: true, check, since, days: full ? q("SELECT d,n,ok1,ok2,peak FROM day_up ORDER BY d DESC LIMIT 30").map(r => [r.d, r.n, r.ok1, r.ok2, r.peak]) : undefined, req: full ? q("SELECT d,req FROM day_req ORDER BY d DESC LIMIT 7").map(r => [r.d, r.req]) : undefined, rows: rows.map(r => [r.m, r.s2, r.l1, r.l2]), outages: q("SELECT s,a,b FROM outage ORDER BY a DESC LIMIT 30").map(r => [r.s, r.a, r.b]) });
     }
     this.prune(now);
+    // 機能ごとの緊急停止（運営の記録の off）。ゲームを更新しなくても、サーバー側で受け付けを止める
+    if (request.method === "POST" && (P === "/mm/join" || P === "/fb" || P === "/stat")) {
+      let off = null; try { off = JSON.parse(this.sql.exec("SELECT v FROM rec WHERE k='main'").toArray()[0].v).off; } catch {}
+      if (off && off[P === "/mm/join" ? "mm" : P === "/fb" ? "fb" : "stat"]) return json({ ok: false, err: "stopped" }, 503);
+    }
     if (!P.startsWith("/admin/")) this.bump((P.split("/")[1] || "root").slice(0, 12), now);
     let body = null;
     if (request.method === "POST") {
