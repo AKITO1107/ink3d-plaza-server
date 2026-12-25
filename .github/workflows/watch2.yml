@@ -1,0 +1,21 @@
+name: watch2
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check サーバー2
+        env:
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          URL="https://ink3d-plaza-2.mjgj79044-0fd.workers.dev"
+          if ! curl -fsS --max-time 10 --retry 2 --retry-delay 20 --retry-all-errors "$URL/health" > /dev/null; then
+            curl -fsS -d "⚠ サーバー2が応答していません" "https://ntfy.sh/$TOPIC" || true
+            exit 1
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            curl -fsS -d "テスト通知：サーバー2は動いています" "https://ntfy.sh/$TOPIC"
+          fi
