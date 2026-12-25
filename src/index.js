@@ -1,4 +1,4 @@
-// インクバトル3D ひろばサーバー（Cloudflare Workers + Durable Objects）
+// インクバトル3D ひろばサーバー（Cloudflare Workers + Durable Objects)
 // - ひろば1部屋 = Durable Object 1つ（部屋の名前で決まる）
 // - 受け取る位置は全員分まとめて、約4回/秒で全員に配る（配る分の通信は無料枠に数えられません）
 // - WebSocket Hibernation API を使うので、だれも話しかけてこない間は眠って、実行時間を使いません
