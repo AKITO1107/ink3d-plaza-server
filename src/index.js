@@ -213,18 +213,19 @@ async function cfUsage(request, env) {
   if (CFU && now - CFU.now < 60000) return json(CFU);   // 1分は使い回す
   const day = new Date(now).toISOString().slice(0, 10);
   const ask = async (node, dim) => {
-    const query = `{viewer{accounts(filter:{accountTag:"${acc}"}){rows:${node}(limit:100,filter:{datetime_geq:"${day}T00:00:00Z",datetime_leq:"${new Date(now).toISOString()}"}){sum{requests}${dim}}}}}`;
+    const query = `{viewer{accounts(filter:{accountTag:"${acc}"}){rows:${node}(limit:1000,filter:{datetime_geq:"${day}T00:00:00Z",datetime_leq:"${new Date(now).toISOString()}"}){${dim}}}}}`;
     const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify({ query }) });
     const j = await r.json().catch(() => null), a = j && j.data && j.data.viewer && j.data.viewer.accounts;
     if (!a || !a[0]) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || "HTTP " + r.status);
     return a[0].rows;
   };
   try {
-    const w = await ask("workersInvocationsAdaptive", "dimensions{scriptName}");
+    const w = await ask("workersInvocationsAdaptive", "sum{requests errors}quantiles{cpuTimeP50 cpuTimeP99}dimensions{scriptName datetimeHour}");
     const scripts = {}; for (const r of w) scripts[r.dimensions.scriptName] = (scripts[r.dimensions.scriptName] || 0) + r.sum.requests;
     let dobj = null;
-    try { dobj = (await ask("durableObjectsInvocationsAdaptiveGroups", "")).reduce((n, r) => n + r.sum.requests, 0); } catch { dobj = null; }
-    CFU = { ok: true, now, day, total: Object.values(scripts).reduce((n, x) => n + x, 0), scripts, dobj, limit: 100000 };
+    try { dobj = (await ask("durableObjectsInvocationsAdaptiveGroups", "sum{requests}")).reduce((n, r) => n + r.sum.requests, 0); } catch { dobj = null; }
+    CFU = { ok: true, now, day, total: Object.values(scripts).reduce((n, x) => n + x, 0), scripts, dobj, limit: 100000,
+      hours: w.map(r => ({ h: r.dimensions.datetimeHour, s: r.dimensions.scriptName, n: r.sum.requests, e: r.sum.errors, p50: r.quantiles.cpuTimeP50, p99: r.quantiles.cpuTimeP99 })) };
     return json(CFU);
   } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
 }
