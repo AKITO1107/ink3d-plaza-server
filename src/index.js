@@ -94,6 +94,31 @@ const APP = {
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
       return json(await sendReport(env));
     }
+    // サーバー2の workers.dev のオン・オフ（運営だけ）。対象はサーバー2に固定。トークンはサーバーの外に出さない
+    if (P0 === "/admin/switch") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      const tok = String(env.CF_SWITCH_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
+      if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) return json({ ok: false, err: "CF_SWITCH_TOKEN か CF_ACCOUNT_ID が未設定です" });
+      const url2 = "https://api.cloudflare.com/client/v4/accounts/" + acc + "/workers/scripts/ink3d-plaza-2/subdomain";
+      const call = async body => {
+        const r = await fetch(url2, { method: body ? "POST" : "GET", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: body && JSON.stringify(body) });
+        const j = await r.json().catch(() => null);
+        if (!j || !j.success) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || "HTTP " + r.status);
+        return j.result;
+      };
+      try {
+        let now2 = await call();
+        if (request.method === "POST") {
+          const b = await request.json().catch(() => ({}));
+          if (typeof b.on !== "boolean") return json({ ok: false, err: "bad request" }, 400);
+          now2 = await call({ enabled: b.on, previews_enabled: !!now2.previews_enabled });
+          const tp = String(env.NTFY_TOPIC || "").trim();
+          if (tp) ctx.waitUntil(fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー2を監視サイトから" + (b.on ? "オン" : "オフ") + "にしました", headers: { Title: "Ink3D" } }).catch(() => {}));
+        }
+        return json({ ok: true, on: !!now2.enabled });
+      } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
+    }
     if (P0 === "/admin/check" && request.method === "POST") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
