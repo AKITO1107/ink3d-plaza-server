@@ -743,7 +743,7 @@ export class Stats {
         }
         q("INSERT OR IGNORE INTO up_min(m,s2) VALUES(0,?)", m);
         q("INSERT OR REPLACE INTO up_min(m,s2,l1,l2) VALUES(?,?,?,?)", m, num("s2") ? 1 : 0, num("l1"), num("l2"));
-        q("DELETE FROM up_min WHERE m>0 AND m<?", m - 1500);
+        q("DELETE FROM up_min WHERE m>0 AND m<?", m - 2900);
         q("DELETE FROM outage WHERE a<?", m - 43200);
       }
       const first = q("SELECT s2 FROM up_min WHERE m=0")[0], since = first ? first.s2 : null, cur = Math.floor(now / 60000);
@@ -752,7 +752,7 @@ export class Stats {
         let peak = 0; try { peak = q("SELECT MAX(n) AS x FROM ccu WHERE t>=?", now - 864e5)[0].x || 0; } catch {}
         return json({ u1: since && cur > from ? Math.min(100, r.n / (cur - from) * 100) : null, u2: r.n ? r.ok / r.n * 100 : null, peak, outages: q("SELECT COUNT(*) AS n FROM outage WHERE a>=?", cur - 1440)[0].n });
       }
-      const full = url.searchParams.get("full"), rows = q("SELECT m,s2,l1,l2 FROM up_min WHERE m>0 AND m>=? ORDER BY m", cur - (full ? 1440 : 65));
+      const full = url.searchParams.get("full"), rows = q("SELECT m,s2,l1,l2 FROM up_min WHERE m>0 AND m>=? ORDER BY m", cur - (full ? 2880 : 65));
       let check; if (full) try { const c = q("SELECT t,j FROM checks WHERE id=1")[0]; if (c) check = { t: c.t, list: JSON.parse(c.j) }; } catch {}
       return json({ ok: true, check, since, days: full ? q("SELECT d,n,ok1,ok2,peak FROM day_up ORDER BY d DESC LIMIT 30").map(r => [r.d, r.n, r.ok1, r.ok2, r.peak]) : undefined, req: full ? q("SELECT d,req FROM day_req ORDER BY d DESC LIMIT 7").map(r => [r.d, r.req]) : undefined, rows: rows.map(r => [r.m, r.s2, r.l1, r.l2]), outages: q("SELECT s,a,b FROM outage ORDER BY a DESC LIMIT 30").map(r => [r.s, r.a, r.b]) });
     }
