@@ -64,6 +64,7 @@ function mvPct(h, lo, hi, q) {                                                //
 const APP = {
   // 1分ごと：この記録が残れば、サーバー1は動いている。あわせてサーバー2を確認して書き残す
   async scheduled(ev, env, ctx) {
+    await restore1(env, ev.scheduledTime);   // サーバー1を時間つきでオフにしていたら、時間が来たら戻す
     const ping = async u => { const t = Date.now(); try { const r = await fetch(u + "/health", { signal: AbortSignal.timeout(10000) }); return r.ok ? Math.max(1, Date.now() - t) : 0; } catch { return 0; } };
     const [l1, l2] = await Promise.all([ping("https://ink3d-plaza.mjgj79044-0fd.workers.dev"), ping("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev")]);
     const m = Math.floor(ev.scheduledTime / 60000);
@@ -126,6 +127,20 @@ const APP = {
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
       const has = n => !!String(env[n] || "").trim();
       return json({ ok: true, keyLen: k.length >= 16, set: Object.fromEntries(["NTFY_TOPIC", "CF_API_TOKEN", "CF_ACCOUNT_ID", "CF_SWITCH_TOKEN", "DISCORD_WEBHOOK"].map(n => [n, has(n)])) });
+    }
+    // サーバー1を時間を決めてオフにする。戻すのは1分ごとの確認（URLがオフでも動く）
+    if (P0 === "/admin/switch1" && request.method === "POST") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      const b = await request.json().catch(() => ({})), min = Math.floor(Number(b.min));
+      if (!(min >= 1 && min <= 30)) return json({ ok: false, err: "時間は1〜30分です" }, 400);
+      try {
+        await sub1(env, null);   // 先にトークンが使えるか確かめる
+        const until = Date.now() + min * 60000, db = env.STATS.getByName("main");
+        await db.fetch("https://do.internal/__off1?until=" + until);   // 戻す時刻を先に残してからオフにする
+        ctx.waitUntil(new Promise(r => setTimeout(r, 1500)).then(() => sub1(env, false)).catch(e => logErr(env, "サーバー1のオフ", e)));
+        return json({ ok: true, until });
+      } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
     }
     if (P0 === "/admin/restart" || P0 === "/admin/srverr" || P0 === "/admin/tables") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
@@ -329,6 +344,29 @@ async function restart2(env, why) {
     await call({ strategy: "percentage", versions: d.versions.map(v => ({ version_id: v.version_id, percentage: v.percentage })), annotations: { "workers/message": "restart " + why } });
     return { ok: true };
   } catch (e) { await logErr(env, "再起動", e); return { ok: false, err: String((e && e.message) || e).slice(0, 160) }; }
+}
+async function sub1(env, on) {   // on が null なら状態を読むだけ
+  const tok = String(env.CF_SWITCH_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
+  if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) throw new Error("CF_SWITCH_TOKEN か CF_ACCOUNT_ID が未設定です");
+  const url = "https://api.cloudflare.com/client/v4/accounts/" + acc + "/workers/scripts/ink3d-plaza/subdomain";
+  const call = async body => {
+    const r = await fetch(url, { method: body ? "POST" : "GET", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: body && JSON.stringify(body) });
+    const j = await r.json().catch(() => null);
+    if (!j || !j.success) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || "HTTP " + r.status);
+    return j.result;
+  };
+  const cur = await call();
+  return on === null ? cur : call({ enabled: on, previews_enabled: !!cur.previews_enabled });
+}
+async function restore1(env, t) {
+  try {
+    const db = env.STATS.getByName("main"), j = await (await db.fetch("https://do.internal/__off1")).json();
+    if (!j.until || t < j.until) return;
+    await sub1(env, true);
+    await db.fetch("https://do.internal/__off1?until=0");
+    const tp = String(env.NTFY_TOPIC || "").trim();
+    if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー1を自動でオンに戻しました", headers: { Title: "Ink3D" } });
+  } catch (e) { await logErr(env, "サーバー1を戻す", e); }
 }
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
@@ -811,6 +849,12 @@ export class Stats {
         try { rows.push([t.name, this.sql.exec("SELECT COUNT(*) AS n FROM " + t.name).toArray()[0].n]); } catch {}
       }
       return json({ ok: true, rows });
+    }
+    if (url.hostname === "do.internal" && P === "/__off1") {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS sw1(id INT PRIMARY KEY, until INT)");
+      if (url.searchParams.has("until")) this.sql.exec("INSERT OR REPLACE INTO sw1(id,until) VALUES(1,?)", Number(url.searchParams.get("until")) || 0);
+      const r = this.sql.exec("SELECT until FROM sw1 WHERE id=1").toArray()[0];
+      return json({ ok: true, until: r ? r.until : 0 });
     }
     if (url.hostname === "do.internal" && P === "/__bad") { this.bad(now); return json({ ok: true }); }
     if (url.hostname === "do.internal" && P === "/__check") {
