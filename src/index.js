@@ -67,7 +67,8 @@ const APP = {
     const ping = async u => { const t = Date.now(); try { const r = await fetch(u + "/health", { signal: AbortSignal.timeout(10000) }); return r.ok ? Math.max(1, Date.now() - t) : 0; } catch { return 0; } };
     const [l1, l2] = await Promise.all([ping("https://ink3d-plaza.mjgj79044-0fd.workers.dev"), ping("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev")]);
     const m = Math.floor(ev.scheduledTime / 60000);
-    await env.STATS.getByName("main").fetch("https://do.internal/__up?m=" + m + "&s2=" + (l2 ? 1 : 0) + "&l1=" + l1 + "&l2=" + l2);
+    const up = await (await env.STATS.getByName("main").fetch("https://do.internal/__up?m=" + m + "&s2=" + (l2 ? 1 : 0) + "&l1=" + l1 + "&l2=" + l2)).json();
+    await tellDown(env, m, (up && up.outages) || []);
     if (m % 60 === 55) try {   // 1時間に1回、その日の使用量を残す（世界時間の日付＝無料枠の区切り）
       const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json();
       if (u.ok) await env.STATS.getByName("main").fetch("https://do.internal/__up?rd=" + u.day + "&req=" + u.total);
@@ -266,6 +267,18 @@ async function runCheck(env, ctx) {
   }
   await env.STATS.getByName("main").fetch("https://do.internal/__check", { method: "POST", body: JSON.stringify(out) });
   return { ok: true, t: Date.now(), list: out };
+}
+// サーバー2の停止を1分ごとの確認で知らせる：最初の5分は毎分、そのあとは10分おき。戻ったら1回
+async function tellDown(env, m, outages) {
+  const open = outages.find(o => o[0] === 2 && o[2] === 0), back = outages.find(o => o[0] === 2 && o[2] === m - 1);
+  let msg = "";
+  if (open) { const d = m - open[1]; if (d < 5 || d % 10 === 0) msg = "🚨 サーバー2が応答していません（" + (d + 1) + "分目）"; }
+  else if (back) msg = "✅ サーバー2が復帰しました（停止 " + (back[2] - back[1] + 1) + "分）";
+  if (!msg) return;
+  const tp = String(env.NTFY_TOPIC || "").trim(), dc = String(env.DISCORD_WEBHOOK || "").trim(), jobs = [];
+  if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) jobs.push(fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", Priority: "urgent", Tags: "rotating_light" } }));
+  if (dc.startsWith("https://discord.com/api/webhooks/")) jobs.push(fetch(dc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "@everyone " + msg }) }));
+  await Promise.allSettled(jobs);
 }
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
