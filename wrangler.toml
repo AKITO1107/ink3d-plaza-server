@@ -42,10 +42,3 @@ ROLE = "all"
 enabled = false
 invocation_logs = true
 
-# ...
-[vars]
-ALLOWED_ORIGINS = ""
-CHAT_MODE = "free"
-NTFY_TOPIC = "ink3d-akito"
-ROLE = "all"
-# ...
