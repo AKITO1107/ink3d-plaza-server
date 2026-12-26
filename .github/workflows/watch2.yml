@@ -3,6 +3,8 @@ on:
   schedule:
     - cron: "2-59/5 * * * *"
   workflow_dispatch:
+permissions:
+  issues: write
 jobs:
   watch:
     runs-on: ubuntu-latest
@@ -10,12 +12,24 @@ jobs:
       - name: check サーバー2
         env:
           TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DISCORD: ${{ secrets.DISCORD_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
         run: |
           URL="https://ink3d-plaza-2.mjgj79044-0fd.workers.dev"
+          TITLE="🚨 サーバー2が応答していません"
+          push() { curl -s -H "Priority: urgent" -H "Tags: rotating_light" -d "$1" "https://ntfy.sh/$TOPIC" > /dev/null || true; }
+          discord() { if [ -n "$DISCORD" ]; then curl -s -H "Content-Type: application/json" -d "{\"content\":\"@everyone $1\"}" "$DISCORD" > /dev/null || true; fi; }
+          OPEN=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "サーバー2が応答していません in:title" --json number --jq '.[0].number' || true)
           if ! curl -fsS --max-time 10 --retry 2 --retry-delay 20 --retry-all-errors "$URL/health" > /dev/null; then
-            curl -fsS -d "⚠ サーバー2が応答していません" "https://ntfy.sh/$TOPIC" || true
+            discord "$TITLE"
+            [ -n "$OPEN" ] || gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "@${GITHUB_REPOSITORY_OWNER} $URL が応答していません。" || true
+            for i in 1 2 3 4 5; do push "$TITLE（$i/5）"; sleep 20; done
             exit 1
+          fi
+          if [ -n "$OPEN" ]; then
+            push "✅ サーバー2が復帰しました"; discord "✅ サーバー2が復帰しました"
+            gh issue close "$OPEN" --repo "$GITHUB_REPOSITORY" --comment "復帰しました" || true
           elif [ "$EVENT" = "workflow_dispatch" ]; then
-            curl -fsS -d "テスト通知：サーバー2は動いています" "https://ntfy.sh/$TOPIC"
+            push "テスト通知：サーバー2は動いています"; discord "テスト通知：サーバー2は動いています"
           fi
