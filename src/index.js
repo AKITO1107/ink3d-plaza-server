@@ -120,10 +120,18 @@ const APP = {
         return json({ ok: true, on: !!now2.enabled });
       } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
     }
-    if (P0 === "/admin/restart" || P0 === "/admin/srverr") {
+    // 設定の点検：入っているかどうかだけを返す（値は返さない）
+    if (P0 === "/admin/config") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      const has = n => !!String(env[n] || "").trim();
+      return json({ ok: true, keyLen: k.length >= 16, set: Object.fromEntries(["NTFY_TOPIC", "CF_API_TOKEN", "CF_ACCOUNT_ID", "CF_SWITCH_TOKEN", "DISCORD_WEBHOOK"].map(n => [n, has(n)])) });
+    }
+    if (P0 === "/admin/restart" || P0 === "/admin/srverr" || P0 === "/admin/tables") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
       if (P0 === "/admin/srverr") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__err")).json());
+      if (P0 === "/admin/tables") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__tables")).json());
       if (request.method !== "POST") return json({ ok: false, err: "bad request" }, 400);
       return json(await restart2(env, "監視サイトから"));
     }
@@ -342,7 +350,7 @@ async function cfUsage(request, env) {
   const tok = String(env.CF_API_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
   if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) return json({ ok: false, err: "CF_API_TOKEN か CF_ACCOUNT_ID が未設定か、形がちがいます" });
   const now = Date.now();
-  if (CFU && now - CFU.now < 60000) return json(CFU);   // 1分は使い回す
+  if (CFU && now - CFU.now < 30000) return json(CFU);   // 1分は使い回す
   const day = new Date(now).toISOString().slice(0, 10);
   const ask = async (node, dim) => {
     const query = `{viewer{accounts(filter:{accountTag:"${acc}"}){rows:${node}(limit:1000,filter:{datetime_geq:"${day}T00:00:00Z",datetime_leq:"${new Date(now).toISOString()}"}){${dim}}}}}`;
@@ -353,7 +361,7 @@ async function cfUsage(request, env) {
   };
   try {
     const w = await ask("workersInvocationsAdaptive", "sum{requests errors}quantiles{cpuTimeP50 cpuTimeP99}dimensions{scriptName datetimeHour}");
-    const scripts = {}; for (const r of w) scripts[r.dimensions.scriptName] = (scripts[r.dimensions.scriptName] || 0) + r.sum.requests;
+    const scripts = {}; for (const r of await ask("workersInvocationsAdaptive", "sum{requests}dimensions{scriptName}")) scripts[r.dimensions.scriptName] = (scripts[r.dimensions.scriptName] || 0) + r.sum.requests;
     let dobj = null;
     try { dobj = (await ask("durableObjectsInvocationsAdaptiveGroups", "sum{requests}")).reduce((n, r) => n + r.sum.requests, 0); } catch { dobj = null; }
     CFU = { ok: true, now, day, total: Object.values(scripts).reduce((n, x) => n + x, 0), scripts, dobj, limit: 100000,
@@ -795,6 +803,14 @@ export class Stats {
         this.sql.exec("DELETE FROM srverr WHERE rowid NOT IN (SELECT rowid FROM srverr ORDER BY t DESC LIMIT 100)");
       }
       return json({ ok: true, rows: this.sql.exec("SELECT t,w,m FROM srverr ORDER BY t DESC LIMIT 30").toArray() });
+    }
+    if (url.hostname === "do.internal" && P === "/__tables") {
+      const rows = [];
+      for (const t of this.sql.exec("SELECT name FROM sqlite_master WHERE type='table'").toArray()) {
+        if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(t.name) || t.name.startsWith("sqlite_")) continue;
+        try { rows.push([t.name, this.sql.exec("SELECT COUNT(*) AS n FROM " + t.name).toArray()[0].n]); } catch {}
+      }
+      return json({ ok: true, rows });
     }
     if (url.hostname === "do.internal" && P === "/__bad") { this.bad(now); return json({ ok: true }); }
     if (url.hostname === "do.internal" && P === "/__check") {
