@@ -64,6 +64,7 @@ function mvPct(h, lo, hi, q) {                                                //
 const APP = {
   // 1分ごと：この記録が残れば、サーバー1は動いている。あわせてサーバー2を確認して書き残す
   async scheduled(ev, env, ctx) {
+    await restoreOff(env, ctx, ev.scheduledTime).catch(e => logErr(env, "停止の自動解除", e));
     await restore1(env, ev.scheduledTime);   // サーバー1を時間つきでオフにしていたら、時間が来たら戻す
     const ping = async u => { const t = Date.now(); try { const r = await fetch(u + "/health", { signal: AbortSignal.timeout(10000) }); return r.ok ? Math.max(1, Date.now() - t) : 0; } catch { return 0; } };
     const [l1, l2] = await Promise.all([ping("https://ink3d-plaza.mjgj79044-0fd.workers.dev"), ping("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev")]);
@@ -367,6 +368,22 @@ async function restore1(env, t) {
     const tp = String(env.NTFY_TOPIC || "").trim();
     if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー1を自動でオンに戻しました", headers: { Title: "Ink3D" } });
   } catch (e) { await logErr(env, "サーバー1を戻す", e); }
+}
+// タイマーつきの停止：時間が来たら元に戻す
+async function restoreOff(env, ctx, t) {
+  if (!env.ADMIN_KEY) return;
+  const call = async (path, body) => (await APP.fetch(new Request("https://ink3d-plaza.mjgj79044-0fd.workers.dev" + path, { method: body ? "POST" : "GET", headers: { "x-admin-key": env.ADMIN_KEY, "content-type": "application/json" }, body: body && JSON.stringify(body) }), env, ctx)).json();
+  const rec = ((await call("/admin/rec-get")) || {}).rec, until = rec && rec.offUntil;
+  if (!until) return;
+  const done = Object.keys(until).filter(k => until[k] && t >= until[k]);
+  if (!done.length) return;
+  const off = Object.assign({}, rec.off), rest = Object.assign({}, until), patch = {};
+  for (const k of done) { delete rest[k]; if (k === "chat") { if (rec.chat === "off") patch.chat = null; } else off[k] = false; }
+  Object.assign(patch, { off, offUntil: rest });
+  const r = await call("/admin/rec-patch", { patch });
+  if (!r || !r.ok) throw new Error((r && r.err) || "書き込めません");
+  const tp = String(env.NTFY_TOPIC || "").trim(), NAME = { chat: "チャット", mm: "クイックマッチ", fb: "ご意見の送信", stat: "試合結果の送信" };
+  if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "時間が来たので再開しました：" + done.map(k => NAME[k] || k).join("、"), headers: { Title: "Ink3D" } }).catch(() => {});
 }
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
