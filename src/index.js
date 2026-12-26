@@ -120,6 +120,13 @@ const APP = {
         return json({ ok: true, on: !!now2.enabled });
       } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
     }
+    if (P0 === "/admin/restart" || P0 === "/admin/srverr") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      if (P0 === "/admin/srverr") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__err")).json());
+      if (request.method !== "POST") return json({ ok: false, err: "bad request" }, 400);
+      return json(await restart2(env, "監視サイトから"));
+    }
     if (P0 === "/admin/check" && request.method === "POST") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
@@ -193,6 +200,16 @@ const APP = {
   },
 };
 export default APP;
+// サーバーの中で起きたエラーを残す（場所と内容だけ。IPは残さない）
+const _fetch = APP.fetch, _sched = APP.scheduled;
+APP.fetch = async function (request, env, ctx) {
+  try { return await _fetch.call(APP, request, env, ctx); }
+  catch (e) { await logErr(env, new URL(request.url).pathname, e); return json({ ok: false, err: "server error" }, 500); }
+};
+APP.scheduled = async function (ev, env, ctx) {
+  try { await _sched.call(APP, ev, env, ctx); }
+  catch (e) { await logErr(env, "1分ごとの確認", e); throw e; }
+};
 
 const num = v => typeof v === "number" && Number.isFinite(v);
 const ci = (v, m) => { v = v | 0; return v < 0 || v >= m ? 0 : v; };
@@ -274,11 +291,36 @@ async function tellDown(env, m, outages) {
   let msg = "";
   if (open) { const d = m - open[1]; if (d < 5 || d % 10 === 0) msg = "🚨 サーバー2が応答していません（" + (d + 1) + "分目）"; }
   else if (back) msg = "✅ サーバー2が復帰しました（停止 " + (back[2] - back[1] + 1) + "分）";
+  if (open && m - open[1] === 10 && env.CF_SWITCH_TOKEN) {
+    const r = await restart2(env, "自動復旧");
+    msg += "\n自動で再起動を1回試しました：" + (r.ok ? "実行できました" : "失敗（" + r.err + "）");
+  }
   if (!msg) return;
   const tp = String(env.NTFY_TOPIC || "").trim(), dc = String(env.DISCORD_WEBHOOK || "").trim(), jobs = [];
   if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) jobs.push(fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", Priority: "urgent", Tags: "rotating_light" } }));
   if (dc.startsWith("https://discord.com/api/webhooks/")) jobs.push(fetch(dc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "@everyone " + msg }) }));
   await Promise.allSettled(jobs);
+}
+async function logErr(env, where, e) {
+  try { await env.STATS.getByName("main").fetch("https://do.internal/__err", { method: "POST", body: JSON.stringify({ w: String(where).slice(0, 60), m: String((e && e.message) || e).slice(0, 200) }) }); } catch {}
+}
+// サーバー2の再起動：いま配信している版を、もう一度配信し直す
+async function restart2(env, why) {
+  const tok = String(env.CF_SWITCH_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
+  if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) return { ok: false, err: "CF_SWITCH_TOKEN か CF_ACCOUNT_ID が未設定です" };
+  const url = "https://api.cloudflare.com/client/v4/accounts/" + acc + "/workers/scripts/ink3d-plaza-2/deployments";
+  const call = async body => {
+    const r = await fetch(url, { method: body ? "POST" : "GET", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: body && JSON.stringify(body) });
+    const j = await r.json().catch(() => null);
+    if (!j || !j.success) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || "HTTP " + r.status);
+    return j.result;
+  };
+  try {
+    const cur = await call(), d = cur && cur.deployments && cur.deployments[0];
+    if (!d) return { ok: false, err: "配信中の版が見つかりません" };
+    await call({ strategy: "percentage", versions: d.versions.map(v => ({ version_id: v.version_id, percentage: v.percentage })), annotations: { "workers/message": "restart " + why } });
+    return { ok: true };
+  } catch (e) { await logErr(env, "再起動", e); return { ok: false, err: String((e && e.message) || e).slice(0, 160) }; }
 }
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
@@ -745,6 +787,15 @@ export class Stats {
   async fetch(request) {
     const url = new URL(request.url), now = this.env.FAKE_NOW ? Number(this.env.FAKE_NOW) : Date.now(), ip = request.headers.get("x-ip") || "?", P = url.pathname;   // FAKE_NOW は、動作確認用（ふだんは設定しない）
     // 稼働の記録（サーバー内部からだけ呼べる）。m=0 の行は、記録を始めた分
+    if (url.hostname === "do.internal" && P === "/__err") {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS srverr(t INT,w TEXT,m TEXT)");
+      if (request.method === "POST") {
+        let b = {}; try { b = JSON.parse(await request.text()); } catch {}
+        this.sql.exec("INSERT INTO srverr(t,w,m) VALUES(?,?,?)", now, b.w || "", b.m || "");
+        this.sql.exec("DELETE FROM srverr WHERE rowid NOT IN (SELECT rowid FROM srverr ORDER BY t DESC LIMIT 100)");
+      }
+      return json({ ok: true, rows: this.sql.exec("SELECT t,w,m FROM srverr ORDER BY t DESC LIMIT 30").toArray() });
+    }
     if (url.hostname === "do.internal" && P === "/__bad") { this.bad(now); return json({ ok: true }); }
     if (url.hostname === "do.internal" && P === "/__check") {
       let list = []; try { list = JSON.parse(await request.text()); } catch {}
