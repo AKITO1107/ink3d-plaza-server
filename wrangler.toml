@@ -1,7 +1,7 @@
-name = "ink3d-plaza"
+name = "ink3d-plaza-2"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
-# 記録係が、同じアカウントのサーバー2を外からと同じように確認するための設定
+# 自分のURLを、外からと同じように確認するための設定
 compatibility_flags = ["global_fetch_strictly_public"]
 
 # ひろばの部屋（位置のまとめ配信）
@@ -36,9 +36,8 @@ ALLOWED_ORIGINS = ""
 CHAT_MODE = "free"
 
 # このサーバーの役割："all"=ひろば＋データ（1台目）／"plaza"=ひろばだけ（2台目・予備）／"data"=データだけ
-ROLE = "all"
+ROLE = "plaza"
 
 [observability.logs]
 enabled = false
 invocation_logs = true
-
