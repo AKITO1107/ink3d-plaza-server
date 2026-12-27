@@ -64,6 +64,12 @@ function mvPct(h, lo, hi, q) {                                                //
 const APP = {
   // 1分ごと：この記録が残れば、サーバー1は動いている。あわせてサーバー2を確認して書き残す
   async scheduled(ev, env, ctx) {
+    if (String(env.ROLE || "") === "plaza") {   // サーバー2：自分のURLが返事をするかを、自分で記録する
+      let l = 0; const t = Date.now();
+      try { const r = await fetch("https://ink3d-plaza-2.mjgj79044-0fd.workers.dev/health", { signal: AbortSignal.timeout(10000) }); if (r.ok) l = Math.max(1, Date.now() - t); } catch {}
+      await env.STATS.getByName("main").fetch("https://do.internal/__up?m=" + Math.floor(ev.scheduledTime / 60000) + "&s2=" + (l ? 1 : 0) + "&l1=" + l + "&l2=" + l);
+      return;
+    }
     await restoreOff(env, ctx, ev.scheduledTime).catch(e => logErr(env, "停止の自動解除", e));
     await restore1(env, ev.scheduledTime);   // サーバー1を時間つきでオフにしていたら、時間が来たら戻す
     const ping = async u => { const t = Date.now(); try { const r = await fetch(u + "/health", { signal: AbortSignal.timeout(10000) }); return r.ok ? Math.max(1, Date.now() - t) : 0; } catch { return 0; } };
@@ -384,7 +390,7 @@ async function restoreOff(env, ctx, t) {
   Object.assign(patch, { off, offUntil: rest });
   const r = await call("/admin/rec-patch", { patch });
   if (!r || !r.ok) throw new Error((r && r.err) || "書き込めません");
-  const tp = String(env.NTFY_TOPIC || "").trim(), NAME = { chat: "チャット", mm: "クイックマッチ", fb: "ご意見の送信", stat: "試合結果の送信" };
+  const tp = String(env.NTFY_TOPIC || "").trim(), NAME = { chat: "チャット", mm: "クイックマッチ", fb: "ご意見の送信", stat: "試合結果の送信", plaza: "ひろばへの入室" };
   if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "時間が来たので再開しました：" + done.map(k => NAME[k] || k).join("、"), headers: { Title: "Ink3D" } }).catch(() => {});
 }
 // 読み取りが上限の80%を超えたら、1日1回知らせる
