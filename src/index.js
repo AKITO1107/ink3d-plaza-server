@@ -144,10 +144,11 @@ const APP = {
         return json({ ok: true, until });
       } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
     }
-    if (P0 === "/admin/restart" || P0 === "/admin/srverr" || P0 === "/admin/tables") {
+    if (P0 === "/admin/restart" || P0 === "/admin/srverr" || P0 === "/admin/tables" || P0 === "/admin/rows") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
       if (P0 === "/admin/srverr") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__err")).json());
+      if (P0 === "/admin/rows") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__rows")).json());
       if (P0 === "/admin/tables") return json(await (await env.STATS.getByName("main").fetch("https://do.internal/__tables")).json());
       if (request.method !== "POST") return json({ ok: false, err: "bad request" }, 400);
       return json(await restart2(env, "監視サイトから"));
@@ -867,7 +868,30 @@ export class Stats {
     return T;
   }
 
+  // 窓口ごとに読んだ行数を数える（メモリの中だけ。数えるための書き込みはしない）
   async fetch(request) {
+    if (!this.meter) {
+      this.meter = { since: Date.now(), by: {} };
+      const real = this.sql, me = this;
+      this.sql = { exec: (...a) => { const c = real.exec(...a); if (me.cur) me.cur.push(c); return c; }, get databaseSize() { return real.databaseSize; } };
+    }
+    const u = new URL(request.url), list = [];
+    if (u.hostname === "do.internal" && u.pathname === "/__rows") return json({ ok: true, since: this.meter.since, list: Object.entries(this.meter.by).sort((a, b) => b[1] - a[1]).slice(0, 12) });
+    this.cur = list;
+    try { return await this.fetch0(request); }
+    finally {
+      const key = u.pathname.slice(0, 30);
+      this.meter.by[key] = (this.meter.by[key] || 0) + list.reduce((n, c) => n + (c.rowsRead || 0), 0);
+    }
+  }
+  // 一定時間は、前に読んだ結果を使う
+  memo(key, ms, read) {
+    this.memos = this.memos || new Map();
+    const hit = this.memos.get(key), t = Date.now();
+    if (hit && t - hit.t < ms) return hit.v;
+    const v = read(); this.memos.set(key, { t, v }); return v;
+  }
+  async fetch0(request) {
     const url = new URL(request.url), now = this.env.FAKE_NOW ? Number(this.env.FAKE_NOW) : Date.now(), ip = request.headers.get("x-ip") || "?", P = url.pathname;   // FAKE_NOW は、動作確認用（ふだんは設定しない）
     // 稼働の記録（サーバー内部からだけ呼べる）。m=0 の行は、記録を始めた分
     if (url.hostname === "do.internal" && P === "/__err") {
@@ -910,9 +934,12 @@ export class Stats {
     }
     if (url.hostname === "do.internal" && (P === "/__up" || P === "/__report")) {
       const q = (x, ...v) => this.sql.exec(x, ...v).toArray();
-      q("CREATE TABLE IF NOT EXISTS up_min(m INTEGER PRIMARY KEY, s2 INT)");
-      for (const c of ["l1", "l2"]) try { q("ALTER TABLE up_min ADD COLUMN " + c + " INT"); } catch {}
-      q("CREATE TABLE IF NOT EXISTS outage(s INT, a INT, b INT)");
+      if (!this.upReady) {
+        q("CREATE TABLE IF NOT EXISTS up_min(m INTEGER PRIMARY KEY, s2 INT)");
+        for (const c of ["l1", "l2"]) try { q("ALTER TABLE up_min ADD COLUMN " + c + " INT"); } catch {}
+        q("CREATE TABLE IF NOT EXISTS outage(s INT, a INT, b INT)");
+        this.upReady = true;
+      }
       // 日ごとのまとめ（日本時間の日付）：n=分の数、ok1/ok2=動いていた分、peak=いちばん多かった人数
       q("CREATE TABLE IF NOT EXISTS day_up(d TEXT PRIMARY KEY,n INT,ok1 INT,ok2 INT,peak INT)");
       q("CREATE TABLE IF NOT EXISTS day_req(d TEXT PRIMARY KEY,req INT)");
@@ -921,7 +948,7 @@ export class Stats {
       const jd = mm => new Date(mm * 60000 + 324e5).toISOString().slice(0, 10);
       const m = Number(url.searchParams.get("m")) || 0, num = k => Number(url.searchParams.get(k)) || 0;
       if (m > 0) {
-        const last = q("SELECT MAX(m) AS x FROM up_min WHERE m>0")[0].x;
+        const last = this.upc && this.upc.length ? this.upc[this.upc.length - 1].m : q("SELECT MAX(m) AS x FROM up_min WHERE m>0")[0].x;
         if (last && m - last > 2) q("INSERT INTO outage(s,a,b) VALUES(1,?,?)", last + 1, m - 1);
         const open = q("SELECT a FROM outage WHERE s=2 AND b=0")[0];
         if (!num("s2") && !open) q("INSERT INTO outage(s,a,b) VALUES(2,?,0)", m);
@@ -935,16 +962,20 @@ export class Stats {
         }
         q("INSERT OR IGNORE INTO up_min(m,s2) VALUES(0,?)", m);
         q("INSERT OR REPLACE INTO up_min(m,s2,l1,l2) VALUES(?,?,?,?)", m, num("s2") ? 1 : 0, num("l1"), num("l2"));
+        if (this.upc) this.upc = this.upc.filter(r => r.m !== m && r.m >= m - 2900).concat({ m, s2: num("s2") ? 1 : 0, l1: num("l1"), l2: num("l2") }).sort((a, b) => a.m - b.m);
         q("DELETE FROM up_min WHERE m>0 AND m<?", m - 2900);
         q("DELETE FROM outage WHERE a<?", m - 43200);
       }
+      if (m > 0 || rd) return json({ ok: true, outages: q("SELECT s,a,b FROM outage ORDER BY a DESC LIMIT 30").map(r => [r.s, r.a, r.b]) });
       const first = q("SELECT s2 FROM up_min WHERE m=0")[0], since = first ? first.s2 : null, cur = Math.floor(now / 60000);
       if (P === "/__report") {
         const from = Math.max(since || cur, cur - 1440), r = q("SELECT COUNT(*) AS n, SUM(s2) AS ok FROM up_min WHERE m>0 AND m>=?", from)[0];
         let peak = 0; try { peak = q("SELECT MAX(n) AS x FROM ccu WHERE t>=?", now - 864e5)[0].x || 0; } catch {}
         return json({ u1: since && cur > from ? Math.min(100, r.n / (cur - from) * 100) : null, u2: r.n ? r.ok / r.n * 100 : null, peak, outages: q("SELECT COUNT(*) AS n FROM outage WHERE a>=?", cur - 1440)[0].n });
       }
-      const full = url.searchParams.get("full"), rows = q("SELECT m,s2,l1,l2 FROM up_min WHERE m>0 AND m>=? ORDER BY m", cur - (full ? 2880 : 65));
+      const full = url.searchParams.get("full");
+      if (!this.upc) this.upc = q("SELECT m,s2,l1,l2 FROM up_min WHERE m>0 AND m>=? ORDER BY m", cur - 2900);
+      const rows = this.upc.filter(r => r.m >= cur - (full ? 2880 : 65));
       let check; if (full) try { const c = q("SELECT t,j FROM checks WHERE id=1")[0]; if (c) check = { t: c.t, list: JSON.parse(c.j) }; } catch {}
       return json({ ok: true, check, since, days: full ? q("SELECT d,n,ok1,ok2,peak FROM day_up ORDER BY d DESC LIMIT 30").map(r => [r.d, r.n, r.ok1, r.ok2, r.peak]) : undefined, req: full ? q("SELECT d,req FROM day_req ORDER BY d DESC LIMIT 7").map(r => [r.d, r.req]) : undefined, rows: rows.map(r => [r.m, r.s2, r.l1, r.l2]), outages: q("SELECT s,a,b FROM outage ORDER BY a DESC LIMIT 30").map(r => [r.s, r.a, r.b]) });
     }
@@ -1732,7 +1763,7 @@ export class Stats {
       }
       if (P === "/admin/ccu" && request.method === "GET") {
         const d = Math.max(1, Math.min(14, Number(url.searchParams.get("d")) || 1));
-        const rows = [...this.sql.exec("SELECT t,n,m,pl FROM ccu WHERE t>=? ORDER BY t", now - d * DAY)];
+        const rows = this.memo("ccu" + d, 300000, () => [...this.sql.exec("SELECT t,n,m,pl FROM ccu WHERE t>=? ORDER BY t", now - d * DAY)]);
         const cur = this.pres ? [...this.pres.values()].filter((v) => now - v.t < 420000).length : 0;
         return json({ ok: true, now, d, rows, cur });
       }
@@ -1821,7 +1852,7 @@ export class Stats {
       }
       if (P === "/admin/usage" && request.method === "GET") {
         this.flushUse(now);
-        const rows = [...this.sql.exec("SELECT day,k,n FROM usage_log WHERE day>=? ORDER BY day DESC", new Date(now - 13 * DAY).toISOString().slice(0, 10))];
+        const rows = this.memo("usage", 120000, () => [...this.sql.exec("SELECT day,k,n FROM usage_log WHERE day>=? ORDER BY day DESC", new Date(now - 13 * DAY).toISOString().slice(0, 10))]);
         return json({ ok: true, today: new Date(now).toISOString().slice(0, 10), rows, db: this.sql.databaseSize == null ? null : this.sql.databaseSize, limit: { req: 100000 } });
       }
       if (P === "/admin/sus-clear" && request.method === "POST") {
