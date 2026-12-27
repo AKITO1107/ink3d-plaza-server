@@ -75,6 +75,7 @@ const APP = {
       const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json();
       if (u.ok) await env.STATS.getByName("main").fetch("https://do.internal/__up?rd=" + u.day + "&req=" + u.total);
     } catch {}
+    if (m % 10 === 3) await rowsAlert(env).catch(e => logErr(env, "読み取り行数の確認", e));
     if (m % 1440 === 1430) await runCheck(env, ctx);   // 日本の朝8:50に健康診断
     if (m % 1440 === 1435) await sendReport(env);
   },
@@ -385,6 +386,16 @@ async function restoreOff(env, ctx, t) {
   const tp = String(env.NTFY_TOPIC || "").trim(), NAME = { chat: "チャット", mm: "クイックマッチ", fb: "ご意見の送信", stat: "試合結果の送信" };
   if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "時間が来たので再開しました：" + done.map(k => NAME[k] || k).join("、"), headers: { Title: "Ink3D" } }).catch(() => {});
 }
+// 読み取りが上限の80%を超えたら、1日1回知らせる
+async function rowsAlert(env) {
+  const tp = String(env.NTFY_TOPIC || "").trim();
+  if (!tp || !env.ADMIN_KEY) return;
+  const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json();
+  if (!u.ok || !(u.rowsRead >= 4000000)) return;
+  const f = await (await env.STATS.getByName("main").fetch("https://do.internal/__rowwarn?d=" + u.day)).json();
+  if (!f.first) return;
+  await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "⚠ データベースの読み取りが " + u.rowsRead.toLocaleString() + " / 5,000,000行です。超えると朝9時まで使えなくなります。監視サイトなどを閉じてください", headers: { Title: "Ink3D", Priority: "urgent", Tags: "rotating_light" } });
+}
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
   if (!/^[A-Za-z0-9_-]{6,64}$/.test(tp)) return { ok: false, err: "サーバーの NTFY_TOPIC が未設定です" };
@@ -419,7 +430,16 @@ async function cfUsage(request, env) {
     const scripts = {}; for (const r of await ask("workersInvocationsAdaptive", "sum{requests}dimensions{scriptName}")) scripts[r.dimensions.scriptName] = (scripts[r.dimensions.scriptName] || 0) + r.sum.requests;
     let dobj = null;
     try { dobj = (await ask("durableObjectsInvocationsAdaptiveGroups", "sum{requests}")).reduce((n, r) => n + r.sum.requests, 0); } catch { dobj = null; }
-    CFU = { ok: true, now, day, total: Object.values(scripts).reduce((n, x) => n + x, 0), scripts, dobj, limit: 100000,
+    // データベースの読み取り・書き込み行数（無料枠は1日に読み取り500万行・書き込み10万行）
+    let rowsRead = null, rowsWritten = null, rowsErr = "";
+    try {
+      const q = `{viewer{accounts(filter:{accountTag:"${acc}"}){rows:durableObjectsPeriodicGroups(limit:1000,filter:{date_geq:"${day}",date_leq:"${day}"}){sum{rowsRead rowsWritten}}}}}`;
+      const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify({ query: q }) });
+      const j = await r.json(), a = j && j.data && j.data.viewer && j.data.viewer.accounts;
+      if (!a || !a[0]) throw new Error((j && j.errors && j.errors[0] && j.errors[0].message) || "HTTP " + r.status);
+      rowsRead = a[0].rows.reduce((n, x) => n + (x.sum.rowsRead || 0), 0); rowsWritten = a[0].rows.reduce((n, x) => n + (x.sum.rowsWritten || 0), 0);
+    } catch (e) { rowsErr = String((e && e.message) || e).slice(0, 120); }
+    CFU = { ok: true, rowsRead, rowsWritten, rowsErr, now, day, total: Object.values(scripts).reduce((n, x) => n + x, 0), scripts, dobj, limit: 100000,
       hours: w.map(r => ({ h: r.dimensions.datetimeHour, s: r.dimensions.scriptName, n: r.sum.requests, e: r.sum.errors, p50: r.quantiles.cpuTimeP50, p99: r.quantiles.cpuTimeP99 })) };
     return json(CFU);
   } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
@@ -872,6 +892,12 @@ export class Stats {
       if (url.searchParams.has("until")) this.sql.exec("INSERT OR REPLACE INTO sw1(id,until) VALUES(1,?)", Number(url.searchParams.get("until")) || 0);
       const r = this.sql.exec("SELECT until FROM sw1 WHERE id=1").toArray()[0];
       return json({ ok: true, until: r ? r.until : 0 });
+    }
+    if (url.hostname === "do.internal" && P === "/__rowwarn") {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS rowwarn(d TEXT PRIMARY KEY)");
+      const d = url.searchParams.get("d") || "", first = !this.sql.exec("SELECT d FROM rowwarn WHERE d=?", d).toArray().length;
+      if (first) this.sql.exec("INSERT INTO rowwarn(d) VALUES(?)", d);
+      return json({ ok: true, first });
     }
     if (url.hostname === "do.internal" && P === "/__bad") { this.bad(now); return json({ ok: true }); }
     if (url.hostname === "do.internal" && P === "/__check") {
