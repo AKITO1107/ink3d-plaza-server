@@ -105,6 +105,19 @@ const APP = {
       return json(await sendReport(env));
     }
     // サーバー2の workers.dev のオン・オフ（運営だけ）。対象はサーバー2に固定。トークンはサーバーの外に出さない
+    if (P0 === "/admin/delay") {
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      let q = "";
+      if (request.method === "POST") {
+        const b = await request.json().catch(() => ({})), ms = Math.floor(Number(b.ms)), min = Math.floor(Number(b.min));
+        if (ms !== 0 && !(ms >= 100 && ms <= 5000 && min >= 1 && min <= 30)) return json({ ok: false, err: "遅さは100〜5000ミリ秒、時間は1〜30分です" }, 400);
+        q = "?ms=" + ms + "&until=" + (ms ? Date.now() + min * 60000 : 0);
+      }
+      const d = await (await env.STATS.getByName("main").fetch("https://do.internal/__delay" + q)).json();
+      slowMem.ms = d.ms; slowMem.until = d.until; slowMem.at = Date.now();
+      return json({ ok: true, ms: d.ms, until: d.until, now: Date.now() });
+    }
     if (P0 === "/admin/switch") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
@@ -187,7 +200,15 @@ const APP = {
       return json({ ok: true, now, salt, len: 7200000, slot: Math.floor(now / 7200000) });
     }
     // 練習用：HEALTH_DELAY_MS（ミリ秒、最大5000）を入れている間だけ、/health の返事を遅らせる
-    if (url.pathname === "/health" && Number(env.HEALTH_DELAY_MS) > 0) await new Promise(r => setTimeout(r, Math.min(Number(env.HEALTH_DELAY_MS), 5000)));
+// 監視サイトの「応答を遅くするスイッチ」と HEALTH_DELAY_MS（練習用。最大5000ミリ秒）
+    if (url.pathname === "/health") {
+      if (env.STATS && Date.now() - slowMem.at > 15000) {   // 返事は待たせず、裏で読み直す
+        slowMem.at = Date.now();
+        ctx.waitUntil(env.STATS.getByName("main").fetch("https://do.internal/__delay").then(r => r.json()).then(d => { slowMem.ms = d.ms; slowMem.until = d.until; }).catch(() => {}));
+      }
+      const wait = Math.max(Number(env.HEALTH_DELAY_MS) || 0, Date.now() < slowMem.until ? slowMem.ms : 0);
+      if (wait > 0) await new Promise(r => setTimeout(r, Math.min(wait, 5000)));
+    }
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role, serves: role === "plaza" ? ["plaza", "live", "clock", "shop"] : role === "data" ? ["data", "live", "clock", "shop"] : ["plaza", "live", "data", "clock", "shop"] });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
@@ -233,6 +254,7 @@ const APP = {
     return json({ ok: false, err: "not found" }, 404);
   },
 };
+const slowMem = { ms: 0, until: 0, at: 0 };
 export default APP;
 // サーバーの中で起きたエラーを残す（場所と内容だけ。IPは残さない）
 const _fetch = APP.fetch, _sched = APP.scheduled;
@@ -924,6 +946,14 @@ export class Stats {
       if (url.searchParams.has("until")) this.sql.exec("INSERT OR REPLACE INTO sw1(id,until) VALUES(1,?)", Number(url.searchParams.get("until")) || 0);
       const r = this.sql.exec("SELECT until FROM sw1 WHERE id=1").toArray()[0];
       return json({ ok: true, until: r ? r.until : 0 });
+    }
+    if (url.hostname === "do.internal" && P === "/__delay") {
+      if (url.searchParams.has("ms")) this.sql.exec("INSERT OR REPLACE INTO cfg(k,v) VALUES('delay',?)", JSON.stringify({ ms: Number(url.searchParams.get("ms")), until: Number(url.searchParams.get("until")) }));
+      if (!this.slow || url.searchParams.has("ms")) {
+        const r = this.sql.exec("SELECT v FROM cfg WHERE k='delay'").toArray()[0];
+        this.slow = r ? JSON.parse(r.v) : { ms: 0, until: 0 };
+      }
+      return json(this.slow);
     }
     if (url.hostname === "do.internal" && P === "/__rowwarn") {
       this.sql.exec("CREATE TABLE IF NOT EXISTS rowwarn(d TEXT PRIMARY KEY)");
