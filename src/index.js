@@ -186,10 +186,12 @@ const APP = {
       const salt = Number.isFinite(sv) ? Math.max(-100000, Math.min(100000, sv)) : 0;
       return json({ ok: true, now, salt, len: 7200000, slot: Math.floor(now / 7200000) });
     }
+    // 練習用：HEALTH_DELAY_MS（ミリ秒、最大5000）を入れている間だけ、/health の返事を遅らせる
+    if (url.pathname === "/health" && Number(env.HEALTH_DELAY_MS) > 0) await new Promise(r => setTimeout(r, Math.min(Number(env.HEALTH_DELAY_MS), 5000)));
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role, serves: role === "plaza" ? ["plaza", "live", "clock", "shop"] : role === "data" ? ["data", "live", "clock", "shop"] : ["plaza", "live", "data", "clock", "shop"] });
 
     // 試合結果・ランキング・フェスの集計・管理は、1つの Stats に集めます
-    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour|rec|announce|visit|result|bal|flags|gf|gift|code|live)(\/|$)/.test(url.pathname)) {
+    if (/^\/(stat|stats|rank|fest|admin|err|errs|fb|mm|mv|bk|goal|fr|ud|mt|ann|lfm|spec|pr|wev|cfg|tour|rec|announce|visit|result|bal|flags|gf|gift|code|live|board)(\/|$)/.test(url.pathname)) {
       const h = new Headers(request.headers);
       h.set("x-ip", request.headers.get("CF-Connecting-IP") || "");
       const stub = env.STATS.getByName("main");
