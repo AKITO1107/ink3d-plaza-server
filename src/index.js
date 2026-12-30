@@ -112,11 +112,11 @@ const APP = {
       if (request.method === "POST") {
         const b = await request.json().catch(() => ({})), ms = Math.floor(Number(b.ms)), min = Math.floor(Number(b.min));
         if (ms !== 0 && !(ms >= 100 && ms <= 5000 && min >= 1 && min <= 30)) return json({ ok: false, err: "遅さは100〜5000ミリ秒、時間は1〜30分です" }, 400);
-        q = "?ms=" + ms + "&until=" + (ms ? Date.now() + min * 60000 : 0);
+        q = "?ms=" + ms + "&until=" + (ms ? Date.now() + min * 60000 : 0) + (b.wave ? "&wave=1" : "");
       }
       const d = await (await env.STATS.getByName("main").fetch("https://do.internal/__delay" + q)).json();
-      slowMem.ms = d.ms; slowMem.until = d.until; slowMem.at = Date.now();
-      return json({ ok: true, ms: d.ms, until: d.until, now: Date.now() });
+      slowMem.ms = d.ms; slowMem.until = d.until; slowMem.wave = d.wave; slowMem.at = Date.now();
+      return json({ ok: true, ms: d.ms, until: d.until, wave: d.wave, now: Date.now() });
     }
     if (P0 === "/admin/switch") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
@@ -204,9 +204,11 @@ const APP = {
     if (url.pathname === "/health") {
       if (env.STATS && Date.now() - slowMem.at > 15000) {   // 返事は待たせず、裏で読み直す
         slowMem.at = Date.now();
-        ctx.waitUntil(env.STATS.getByName("main").fetch("https://do.internal/__delay").then(r => r.json()).then(d => { slowMem.ms = d.ms; slowMem.until = d.until; }).catch(() => {}));
+        ctx.waitUntil(env.STATS.getByName("main").fetch("https://do.internal/__delay").then(r => r.json()).then(d => { slowMem.ms = d.ms; slowMem.until = d.until; slowMem.wave = d.wave; }).catch(() => {}));
       }
-      const wait = Math.max(Number(env.HEALTH_DELAY_MS) || 0, Date.now() < slowMem.until ? slowMem.ms : 0);
+      // 波：40秒周期で 0 から指定の遅さまで上下する
+      const swing = slowMem.wave ? (1 - Math.cos(Date.now() / 40000 * 2 * Math.PI)) / 2 : 1;
+      const wait = Math.max(Number(env.HEALTH_DELAY_MS) || 0, Date.now() < slowMem.until ? Math.round(slowMem.ms * swing) : 0);
       if (wait > 0) await new Promise(r => setTimeout(r, Math.min(wait, 5000)));
     }
     if (url.pathname === "/health") return json({ ok: true, ver: VER, t: Date.now(), chat: String(env.CHAT_MODE || "free"), role, serves: role === "plaza" ? ["plaza", "live", "clock", "shop"] : role === "data" ? ["data", "live", "clock", "shop"] : ["plaza", "live", "data", "clock", "shop"] });
@@ -948,7 +950,7 @@ export class Stats {
       return json({ ok: true, until: r ? r.until : 0 });
     }
     if (url.hostname === "do.internal" && P === "/__delay") {
-      if (url.searchParams.has("ms")) this.sql.exec("INSERT OR REPLACE INTO cfg(k,v) VALUES('delay',?)", JSON.stringify({ ms: Number(url.searchParams.get("ms")), until: Number(url.searchParams.get("until")) }));
+      if (url.searchParams.has("ms")) this.sql.exec("INSERT OR REPLACE INTO cfg(k,v) VALUES('delay',?)", JSON.stringify({ ms: Number(url.searchParams.get("ms")), until: Number(url.searchParams.get("until")), wave: url.searchParams.has("wave") }));
       if (!this.slow || url.searchParams.has("ms")) {
         const r = this.sql.exec("SELECT v FROM cfg WHERE k='delay'").toArray()[0];
         this.slow = r ? JSON.parse(r.v) : { ms: 0, until: 0 };
