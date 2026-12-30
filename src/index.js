@@ -1128,9 +1128,10 @@ export class Stats {
     // ---- 操作パネルの記録（メンテナンス・お知らせ・ブロック・予約など）。JSONbinの代わりに、ここに置く。読むのは全員、書くのは運営だけ
     if (P === "/rec" && request.method === "GET") {
       const r = [...this.sql.exec("SELECT v,ver,t FROM rec WHERE k='main'")][0];
-      if (!r) return json({ ok: true, empty: true });
+      const rl = [...this.sql.exec("SELECT v FROM cfg WHERE k='reload'")][0]; let reload; try { reload = rl ? JSON.parse(rl.v) : undefined; } catch (e) {}
+      if (!r) return json({ ok: true, empty: true, reload });
       let rec = null; try { rec = JSON.parse(r.v); } catch (e) { rec = null; }
-      return json({ ok: true, empty: !rec, ver: r.ver, t: r.t, rec });
+      return json({ ok: true, empty: !rec, ver: r.ver, t: r.t, rec, reload });
     }
 
     // ---- 機能のオン・オフ（段階公開）。読むのは全員、書くのは運営だけ
@@ -1776,6 +1777,11 @@ export class Stats {
         if (!r) return json({ ok: true, empty: true });
         let rec = null; try { rec = JSON.parse(r.v); } catch (e) { rec = null; }
         return json({ ok: true, empty: !rec, ver: r.ver, t: r.t, rec });
+      }
+      if (P === "/admin/rec-reload" && request.method === "POST") {   // 遊んでいる全員に再読み込みの合図
+        const v = { t: now, now: !!(body && body.now) };
+        this.sql.exec("INSERT OR REPLACE INTO cfg(k,v) VALUES('reload',?)", JSON.stringify(v));
+        return json({ ok: true, reload: v });
       }
       if (P === "/admin/rec-set" && request.method === "POST") {
         const rec = body && body.rec;
