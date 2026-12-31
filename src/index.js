@@ -455,7 +455,7 @@ async function cfUsage(request, env) {
   const tok = String(env.CF_API_TOKEN || "").trim(), acc = String(env.CF_ACCOUNT_ID || "").trim();
   if (!tok || !/^[0-9a-f]{32}$/i.test(acc)) return json({ ok: false, err: "CF_API_TOKEN か CF_ACCOUNT_ID が未設定か、形がちがいます" });
   const now = Date.now();
-  if (CFU && now - CFU.now < 30000) return json(CFU);   // 1分は使い回す
+  if (CFU && now - CFU.now < 10000) return json(CFU);   // 10秒は使い回す
   const day = new Date(now).toISOString().slice(0, 10);
   const ask = async (node, dim) => {
     const query = `{viewer{accounts(filter:{accountTag:"${acc}"}){rows:${node}(limit:1000,filter:{datetime_geq:"${day}T00:00:00Z",datetime_leq:"${new Date(now).toISOString()}"}){${dim}}}}}`;
