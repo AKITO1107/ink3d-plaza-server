@@ -137,7 +137,7 @@ const APP = {
           if (typeof b.on !== "boolean") return json({ ok: false, err: "bad request" }, 400);
           now2 = await call({ enabled: b.on, previews_enabled: !!now2.previews_enabled });
           const tp = String(env.NTFY_TOPIC || "").trim();
-          if (tp) ctx.waitUntil(fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー2を監視サイトから" + (b.on ? "オン" : "オフ") + "にしました", headers: { Title: "Ink3D" } }).catch(() => {}));
+          if (tp) ctx.waitUntil(fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー2を監視サイトから" + (b.on ? "オン" : "オフ") + "にしました", headers: { Title: "Ink3D", ...clickTo(env, "rec") } }).catch(() => {}));
         }
         return json({ ok: true, on: !!now2.enabled });
       } catch (e) { return json({ ok: false, err: String((e && e.message) || e).slice(0, 160) }); }
@@ -344,6 +344,12 @@ async function runCheck(env, ctx) {
   return { ok: true, t: Date.now(), list: out };
 }
 // サーバー2の停止を1分ごとの確認で知らせる：最初の5分は毎分、そのあとは10分おき。戻ったら1回
+// 通知を押すと監視サイトの関係する場所が開く（環境変数 MONITOR_URL がある時だけ）
+function cardFor(m) { return /使用|読み取り|枠|80%|90%/.test(m) ? "gauge" : /遅/.test(m) ? "seis" : "rec"; }
+function clickTo(env, card) {
+  const u = String((env && env.MONITOR_URL) || "").trim().replace(/#.*$/, "");
+  return /^https:\/\/[!-~]+$/.test(u) ? { Click: u + "#card-" + card } : {};
+}
 async function tellDown(env, m, outages) {
   const open = outages.find(o => o[0] === 2 && o[2] === 0), back = outages.find(o => o[0] === 2 && o[2] === m - 1);
   let msg = "";
@@ -355,7 +361,7 @@ async function tellDown(env, m, outages) {
   }
   if (!msg) return;
   const tp = String(env.NTFY_TOPIC || "").trim(), dc = String(env.DISCORD_WEBHOOK || "").trim(), jobs = [];
-  if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) jobs.push(fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", Priority: "urgent", Tags: "rotating_light" } }));
+  if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) jobs.push(fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", ...clickTo(env, cardFor(msg)), Priority: "urgent", Tags: "rotating_light" } }));
   if (dc.startsWith("https://discord.com/api/webhooks/")) jobs.push(fetch(dc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "@everyone " + msg }) }));
   await Promise.allSettled(jobs);
 }
@@ -400,7 +406,7 @@ async function restore1(env, t) {
     await sub1(env, true);
     await db.fetch("https://do.internal/__off1?until=0");
     const tp = String(env.NTFY_TOPIC || "").trim();
-    if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー1を自動でオンに戻しました", headers: { Title: "Ink3D" } });
+    if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "サーバー1を自動でオンに戻しました", headers: { Title: "Ink3D", ...clickTo(env, "rec") } });
   } catch (e) { await logErr(env, "サーバー1を戻す", e); }
 }
 // タイマーつきの停止：時間が来たら元に戻す
@@ -417,7 +423,7 @@ async function restoreOff(env, ctx, t) {
   const r = await call("/admin/rec-patch", { patch });
   if (!r || !r.ok) throw new Error((r && r.err) || "書き込めません");
   const tp = String(env.NTFY_TOPIC || "").trim(), NAME = { chat: "チャット", mm: "クイックマッチ", fb: "ご意見の送信", stat: "試合結果の送信", plaza: "ひろばへの入室" };
-  if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "時間が来たので再開しました：" + done.map(k => NAME[k] || k).join("、"), headers: { Title: "Ink3D" } }).catch(() => {});
+  if (tp) await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "時間が来たので再開しました：" + done.map(k => NAME[k] || k).join("、"), headers: { Title: "Ink3D", ...clickTo(env, "rec") } }).catch(() => {});
 }
 // 読み取りが上限の80%を超えたら、1日1回知らせる
 async function rowsAlert(env) {
@@ -427,7 +433,7 @@ async function rowsAlert(env) {
   if (!u.ok || !(u.rowsRead >= 4000000)) return;
   const f = await (await env.STATS.getByName("main").fetch("https://do.internal/__rowwarn?d=" + u.day)).json();
   if (!f.first) return;
-  await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "⚠ データベースの読み取りが " + u.rowsRead.toLocaleString() + " / 5,000,000行です。超えると朝9時まで使えなくなります。監視サイトなどを閉じてください", headers: { Title: "Ink3D", Priority: "urgent", Tags: "rotating_light" } });
+  await fetch("https://ntfy.sh/" + tp, { method: "POST", body: "⚠ データベースの読み取りが " + u.rowsRead.toLocaleString() + " / 5,000,000行です。超えると朝9時まで使えなくなります。監視サイトなどを閉じてください", headers: { Title: "Ink3D", ...clickTo(env, "gauge"), Priority: "urgent", Tags: "rotating_light" } });
 }
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || "").trim();
@@ -437,7 +443,7 @@ async function sendReport(env) {
   try { const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json(); if (u.ok) use = u.total.toLocaleString() + " / 100,000回"; } catch {}
   const pc = v => v == null ? "記録なし" : v.toFixed(2) + "%";
   const msg = "【毎日のレポート】\n稼働率（24時間）\n サーバー1：" + pc(d.u1) + "\n サーバー2：" + pc(d.u2) + "\n今日の使用量：" + use + "\nピーク人数：" + d.peak + "人\n停止：" + d.outages + "回";
-  const r = await fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D" } });
+  const r = await fetch("https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", ...clickTo(env, cardFor(msg)) } });
   return r.ok ? { ok: true } : { ok: false, err: "ntfy HTTP " + r.status };
 }
 let CFU = null;
@@ -775,7 +781,7 @@ export class Stats {
   alert(kind, msg, now) {
     this.sql.exec("INSERT INTO alerts(t,kind,msg) VALUES(?,?,?)", now, kind, String(msg).slice(0, 200));
     const tp = String(this.env.NTFY_TOPIC || "");
-    if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) fetch("https://ntfy.sh/" + tp, { method: "POST", body: String(msg).slice(0, 200), headers: { Title: "Ink3D", Tags: "warning" } }).catch(() => {});
+    if (/^[A-Za-z0-9_-]{6,64}$/.test(tp)) fetch("https://ntfy.sh/" + tp, { method: "POST", body: String(msg).slice(0, 200), headers: { Title: "Ink3D", ...clickTo(this.env, cardFor(String(msg))), Tags: "warning" } }).catch(() => {});
     return /^[A-Za-z0-9_-]{6,64}$/.test(tp);
   }
   getMin(now) {                                                // 最低バージョン（30秒ためておく）
