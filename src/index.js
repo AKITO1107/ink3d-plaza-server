@@ -105,6 +105,18 @@ const APP = {
       return json(await sendReport(env));
     }
     // サーバー2の workers.dev のオン・オフ（運営だけ）。対象はサーバー2に固定。トークンはサーバーの外に出さない
+    if (P0 === "/admin/notify" && request.method === "POST") {   // 監視サイトの代わりに ntfy へ送る
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      const topic = String(env.NTFY_TOPIC || "").trim();
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(topic)) return json({ ok: false, err: "サーバー1の NTFY_TOPIC が未設定か、形が違います" });
+      const b = await request.json().catch(() => ({}));
+      try {
+        const r = await fetch("https://ntfy.sh/" + topic, { method: "POST", body: String(b.msg || "").slice(0, 500), headers: { Title: "Ink3D", ...clickTo(env, cardFor(String(b.msg || ""))) } });
+        const t = r.ok ? "" : (await r.text().catch(() => "")).slice(0, 150);
+        return json({ ok: r.ok, status: r.status, err: r.ok ? "" : "ntfyが断りました（" + r.status + "）" + t, same: topic === String(b.topic || "") });
+      } catch (e) { return json({ ok: false, err: "サーバーから ntfy につながりません：" + String(e.message || e).slice(0, 100) }); }
+    }
     if (P0 === "/admin/delay") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
