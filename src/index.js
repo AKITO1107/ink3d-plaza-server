@@ -459,16 +459,33 @@ async function rowsAlert(env) {
 }
 // レポートを送る時か。既定は6時間ごと（日本時間の2:55・8:55・14:55・20:55）。REPORT_HOURS で 1,2,3,4,6,8,12,24 に変えられる
 function reportDue(env, m) { const h = Number(env && env.REPORT_HOURS), step = ([1, 2, 3, 4, 6, 8, 12, 24].includes(h) ? h : 6) * 60; return m % step === 1435 % step; }
+// 定期レポートのカード。緑＝良好、黄＝注意、赤＝要確認
+function reportCard(env, d, use) {
+  const used = Number(String(use).split("/")[0].replace(/[^0-9]/g, "")) || 0, ups = [d.u1, d.u2].filter(v => v != null);
+  const bad = ups.some(v => v < 95) || used >= 95000, warn = !ups.length || ups.some(v => v < 99.5) || used >= 80000 || d.outages > 0;
+  const pc = v => v == null ? "記録なし" : (v >= 99.5 ? "🟢 " : v >= 95 ? "🟡 " : "🔴 ") + v.toFixed(2) + "%";
+  const card = { title: (bad ? "🔴 定期レポート：要確認" : warn ? "🟡 定期レポート：注意" : "🟢 定期レポート：良好"), color: bad ? 0xe74c3c : warn ? 0xf1c40f : 0x2ecc71, timestamp: new Date().toISOString(),
+    fields: [{ name: "サーバー1 稼働率（24時間）", value: pc(d.u1), inline: true }, { name: "サーバー2 稼働率（24時間）", value: pc(d.u2), inline: true },
+      { name: "今日の使用量（朝9時から）", value: String(use), inline: false }, { name: "ピーク人数", value: d.peak + "人", inline: true }, { name: "停止", value: d.outages + "回", inline: true }] };
+  const link = clickTo(env, used >= 80000 ? "gauge" : "rec").Click;
+  if (link) card.url = link;
+  return card;
+}
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || (discordUrl(env) ? "discord-only" : "")).trim();
-  if (!/^[A-Za-z0-9_-]{6,64}$/.test(tp)) return { ok: false, err: "サーバーの NTFY_TOPIC が未設定です" };
+  if (!discordUrl({ DISCORD_WEBHOOK: env.DISCORD_REPORT_WEBHOOK }) && !/^[A-Za-z0-9_-]{6,64}$/.test(tp)) return { ok: false, err: "通知先（DISCORD_WEBHOOK など）が未設定です" };
   const d = await (await env.STATS.getByName("main").fetch("https://do.internal/__report")).json();
   let use = "取得できません";
   try { const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json(); if (u.ok) use = u.total.toLocaleString() + " / 100,000回"; } catch {}
   const pc = v => v == null ? "記録なし" : v.toFixed(2) + "%";
   const msg = "【定期レポート】\n稼働率（24時間）\n サーバー1：" + pc(d.u1) + "\n サーバー2：" + pc(d.u2) + "\n今日の使用量：" + use + "\nピーク人数：" + d.peak + "人\n停止：" + d.outages + "回";
-  const r = await pushSend(env, "https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", ...clickTo(env, cardFor(msg)) } });
-  return r.ok ? { ok: true } : { ok: false, err: "ntfy HTTP " + r.status };
+  // レポート用のウェブフックがあればそちらへ。Discord にはカードの形で送る
+  const rw = discordUrl({ DISCORD_WEBHOOK: env.DISCORD_REPORT_WEBHOOK }), dc = rw || discordUrl(env);
+  let r;
+  if (dc) r = await fetch(dc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ embeds: [reportCard(env, d, use)], allowed_mentions: { parse: [] } }) });
+  else r = await pushSend(env, "https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", ...clickTo(env, cardFor(msg)) } });
+  const via = dc ? "Discord" : "ntfy";
+  return r.ok ? { ok: true, via, separate: !!rw } : { ok: false, err: via + "が断りました（" + r.status + "）" };
 }
 let CFU = null;
 async function cfUsage(request, env) {
