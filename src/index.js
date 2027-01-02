@@ -118,6 +118,17 @@ const APP = {
         return json({ ok: r.ok, via, status: r.status, err: r.ok ? "" : via + "が断りました（" + r.status + "）" + t, same: via === "Discord" || topic === String(b.topic || "") });
       } catch (e) { return json({ ok: false, err: "サーバーから通知先につながりません：" + String(e.message || e).slice(0, 100) }); }
     }
+    if (P0 === "/discord" && request.method === "POST") return discordCmd(request, env, ctx);
+    if (P0 === "/admin/discord-setup" && request.method === "POST") {   // /server コマンドを Discord に登録する
+      const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
+      if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
+      const id = String(env.DISCORD_APP_ID || "").trim(), tk = String(env.DISCORD_BOT_TOKEN || "").trim();
+      if (!/^\d{15,22}$/.test(id) || !tk) return json({ ok: false, err: "DISCORD_APP_ID か DISCORD_BOT_TOKEN が未設定です" });
+      const choices = [["状態を見る", "status"], ["サーバー2をオン", "on2"], ["サーバー2をオフ", "off2"], ["メンテナンス開始", "stop"], ["メンテナンス終了", "start"]].map(c => ({ name: c[0], value: c[1] }));
+      const r = await fetch("https://discord.com/api/v10/applications/" + id + "/commands", { method: "PUT", headers: { authorization: "Bot " + tk, "content-type": "application/json", "user-agent": "DiscordBot (https://workers.dev, 1.0)" },
+        body: JSON.stringify([{ name: "server", description: "インクバトル3Dのサーバー操作", default_member_permissions: "0", options: [{ type: 3, name: "action", description: "やること", required: true, choices }] }]) });
+      return json(r.ok ? { ok: true } : { ok: false, err: "Discordが断りました（" + r.status + "）" });
+    }
     if (P0 === "/admin/delay") {
       const k = env.ADMIN_KEY, g = request.headers.get("x-admin-key") || "";
       if (!k || k.length < 8 || g !== k) { await badKey(env, g); return json({ ok: false, err: "forbidden" }, 403); }
@@ -366,6 +377,30 @@ function pushSend(env, url, init) {
   const h = (init && init.headers) || {}, urgent = h.Priority === "urgent";
   const content = ((urgent ? "@everyone " : "") + String((init && init.body) || "") + (h.Click ? "\n<" + h.Click + ">" : "")).slice(0, 1900);
   return fetch(dc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content, allowed_mentions: { parse: urgent ? ["everyone"] : [] } }) });
+}
+// Discord の /server コマンド。本物の通信で、本人（DISCORD_OWNER_ID）の時だけ動く
+async function discordCmd(request, env, ctx) {
+  const hex = h => new Uint8Array((String(h).match(/../g) || []).map(x => parseInt(x, 16)));
+  const pub = String(env.DISCORD_PUBLIC_KEY || "").trim(), sig = request.headers.get("x-signature-ed25519") || "", ts = request.headers.get("x-signature-timestamp") || "", body = await request.text();
+  let good = false;
+  try { if (/^[0-9a-f]{64}$/i.test(pub) && /^[0-9a-f]{128}$/i.test(sig) && body.length < 20000) { const key = await crypto.subtle.importKey("raw", hex(pub), { name: "Ed25519" }, false, ["verify"]); good = await crypto.subtle.verify({ name: "Ed25519" }, key, hex(sig), new TextEncoder().encode(ts + body)); } } catch (e) {}
+  if (!good) return new Response("bad signature", { status: 401 });
+  const it = JSON.parse(body), reply = (content, type = 4) => json({ type, data: { content, flags: 64 } });
+  if (it.type === 1) return json({ type: 1 });
+  const user = String(((it.member && it.member.user) || it.user || {}).id || ""), owner = String(env.DISCORD_OWNER_ID || "").trim();
+  if (!owner || user !== owner) return reply("この操作は、持ち主だけが使えます");
+  if (it.type !== 2 || !it.data || it.data.name !== "server") return reply("知らないコマンドです");
+  const action = String(((it.data.options || [])[0] || {}).value || "");
+  const call = async (path, b) => (await APP.fetch(new Request(new URL(path, request.url), { method: b ? "POST" : "GET", headers: { "x-admin-key": env.ADMIN_KEY || "", "content-type": "application/json" }, body: b && JSON.stringify(b) }), env, ctx)).json();
+  const run = async () => {
+    if (action === "on2" || action === "off2") { const j = await call("/admin/switch", { on: action === "on2" }); return j.ok ? "✅ サーバー2を" + (j.on ? "オン" : "オフ") + "にしました" : "❌ " + j.err; }
+    if (action === "stop" || action === "start") { const j = await call("/admin/rec-patch", { patch: { stopped: action === "stop" ? true : null } }); return j.ok ? (action === "stop" ? "✅ メンテナンスを開始しました" : "✅ メンテナンスを終了しました") + "（ゲームへの反映は少し遅れます）" : "❌ " + j.err; }
+    const a = await call("/admin/switch").catch(() => ({})), b = await call("/rec").catch(() => ({}));
+    return "サーバー1：動いています\nメンテナンス：" + (!b.ok ? "確認できません" : b.rec && b.rec.stopped ? "🛑 中" : "なし") + "\nサーバー2：" + (a.ok ? (a.on ? "🟢 オン" : "⚪ オフ") : "確認できません（" + (a.err || "") + "）");
+  };
+  // 3秒以内に返事がいるので、先に受け付けてから結果を書きこむ
+  ctx.waitUntil(run().catch(e => "❌ " + String(e.message || e).slice(0, 150)).then(content => fetch("https://discord.com/api/v10/webhooks/" + it.application_id + "/" + it.token + "/messages/@original", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ content }) })));
+  return json({ type: 5, data: { flags: 64 } });
 }
 function cardFor(m) { return /使用|読み取り|枠|80%|90%/.test(m) ? "gauge" : /遅/.test(m) ? "seis" : "rec"; }
 function clickTo(env, card) {
