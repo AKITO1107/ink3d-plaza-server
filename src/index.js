@@ -83,7 +83,7 @@ const APP = {
     } catch {}
     if (m % 10 === 3) await rowsAlert(env).catch(e => logErr(env, "読み取り行数の確認", e));
     if (m % 1440 === 1430) await runCheck(env, ctx);   // 日本の朝8:50に健康診断
-    if (m % 1440 === 1435) await sendReport(env);
+    if (reportDue(env, m)) await sendReport(env);
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -457,6 +457,8 @@ async function rowsAlert(env) {
   if (!f.first) return;
   await pushSend(env, "https://ntfy.sh/" + tp, { method: "POST", body: "⚠ データベースの読み取りが " + u.rowsRead.toLocaleString() + " / 5,000,000行です。超えると朝9時まで使えなくなります。監視サイトなどを閉じてください", headers: { Title: "Ink3D", ...clickTo(env, "gauge"), Priority: "urgent", Tags: "rotating_light" } });
 }
+// レポートを送る時か。既定は6時間ごと（日本時間の2:55・8:55・14:55・20:55）。REPORT_HOURS で 1,2,3,4,6,8,12,24 に変えられる
+function reportDue(env, m) { const h = Number(env && env.REPORT_HOURS), step = ([1, 2, 3, 4, 6, 8, 12, 24].includes(h) ? h : 6) * 60; return m % step === 1435 % step; }
 async function sendReport(env) {
   const tp = String(env.NTFY_TOPIC || (discordUrl(env) ? "discord-only" : "")).trim();
   if (!/^[A-Za-z0-9_-]{6,64}$/.test(tp)) return { ok: false, err: "サーバーの NTFY_TOPIC が未設定です" };
@@ -464,7 +466,7 @@ async function sendReport(env) {
   let use = "取得できません";
   try { const u = await (await cfUsage(new Request("https://do.internal", { headers: { "x-admin-key": env.ADMIN_KEY } }), env)).json(); if (u.ok) use = u.total.toLocaleString() + " / 100,000回"; } catch {}
   const pc = v => v == null ? "記録なし" : v.toFixed(2) + "%";
-  const msg = "【毎日のレポート】\n稼働率（24時間）\n サーバー1：" + pc(d.u1) + "\n サーバー2：" + pc(d.u2) + "\n今日の使用量：" + use + "\nピーク人数：" + d.peak + "人\n停止：" + d.outages + "回";
+  const msg = "【定期レポート】\n稼働率（24時間）\n サーバー1：" + pc(d.u1) + "\n サーバー2：" + pc(d.u2) + "\n今日の使用量：" + use + "\nピーク人数：" + d.peak + "人\n停止：" + d.outages + "回";
   const r = await pushSend(env, "https://ntfy.sh/" + tp, { method: "POST", body: msg, headers: { Title: "Ink3D", ...clickTo(env, cardFor(msg)) } });
   return r.ok ? { ok: true } : { ok: false, err: "ntfy HTTP " + r.status };
 }
